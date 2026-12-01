@@ -36,6 +36,27 @@ class Placement:
         return float(self.node_load.max() / self.node_load.mean())
 
 
+def stripe_backups(assign: np.ndarray, homes: np.ndarray, backed: np.ndarray, n_nodes: int) -> np.ndarray:
+    """Interleaved declustering of backup copies (hybrid layout).
+
+    The backup of each backed shard is split by hash(chunk id) into N-1 pieces, one on every node
+    except the shard's home. Losing the home node then costs nothing (all pieces survive), and losing
+    k nodes costs a shard only the pieces on those nodes, never the whole shard.
+
+    assign[c] = shard of chunk c; homes[s] = home node of shard s; backed[s] = shard s has a backup.
+    Returns the backup node per chunk, or -1 for chunks whose shard has no backup.
+    """
+    from prep.sharding import stable_hash
+
+    if n_nodes < 2:
+        raise ValueError("striped backups need at least 2 nodes")
+    h = (stable_hash(np.arange(len(assign))) % np.uint64(n_nodes - 1)).astype(np.int64)  # 0..N-2
+    home = np.asarray(homes)[assign]
+    node = h + (h >= home)  # skip the home node: maps 0..N-2 onto the N-1 other nodes
+    node[~np.asarray(backed)[assign]] = -1
+    return node
+
+
 def fallback_neighbours(centroids: np.ndarray) -> np.ndarray:
     """For each shard, the shard with the most similar centroid (cosine). Fixed per shard."""
     c = centroids / np.linalg.norm(centroids, axis=1, keepdims=True)

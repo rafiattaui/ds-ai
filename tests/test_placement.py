@@ -1,7 +1,28 @@
 import numpy as np
 import pytest
 
-from prep.placement import fallback_neighbours, place
+from prep.placement import fallback_neighbours, place, stripe_backups
+
+
+def test_stripes_never_on_home_and_spread_evenly():
+    N, S = 4, 3
+    assign = np.repeat(np.arange(S), 3000)
+    homes = np.array([0, 2, 3])
+    stripe = stripe_backups(assign, homes, np.array([True, True, False]), N)
+    for s in (0, 1):
+        nodes = stripe[assign == s]
+        assert homes[s] not in nodes
+        counts = np.bincount(nodes, minlength=N)
+        others = [n for n in range(N) if n != homes[s]]
+        assert counts[others].min() > 0.9 * counts[others].max()  # ~1/(N-1) each
+    assert (stripe[assign == 2] == -1).all()  # not backed
+
+
+def test_stripe_survives_home_failure():
+    assign = np.zeros(1000, dtype=np.int64)
+    stripe = stripe_backups(assign, np.array([1]), np.array([True]), 4)
+    # Home (node 1) dead: every vector still has a live backup piece.
+    assert (stripe != 1).all() and (stripe >= 0).all()
 
 
 def test_anti_affinity_and_copy_counts():

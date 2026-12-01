@@ -87,7 +87,9 @@ def main():
         corr = float(np.corrcoef(w * u, loss)[0, 1]) if loss.std() > 0 else float("nan")
         log.write({"zipf": a, "base_recall": base, "w": w, "u": u, "loss": loss,
                    "concentration": conc, "corr_wu_loss": corr})
-        print(f"{'':>5} corr(w*u, loss) = {corr:.2f}   baseline recall = {base:.3f}")
+        # Only queries that contact s change when s is removed, so loss_s = u_s * (weighted recall of those
+        # queries) ∝ w_s * u_s by construction: this is a sanity check, NOT validation of the model.
+        print(f"{'':>5} corr(w*u, loss) = {corr:.2f} (identity check, not evidence)   baseline recall = {base:.3f}")
 
         # Model-predicted loss (k random nodes die at once) for each allocator vs uniform at equal budget.
         for N in q2["nodes"]:

@@ -58,12 +58,14 @@ def load(out: Path) -> Corpus:
                   np.array(sorted(chunks["topic"].unique())))
 
 
-def contacted(order: np.ndarray, m: int, available: np.ndarray | None = None) -> np.ndarray:
+def contacted(order: np.ndarray, m, available: np.ndarray | None = None) -> np.ndarray:
     """(n, S) bool: each query contacts its first m AVAILABLE shards in routing order.
-    With some shards down, the next-closest shards take their place (natural fallback)."""
+    With some shards down, the next-closest shards take their place (natural fallback).
+    m may be an int or a per-query array."""
     n, S = order.shape
     av = np.ones(S, bool) if available is None else available
     av_in_order = av[order]
+    m = np.asarray(m).reshape(-1, 1) if np.ndim(m) else m
     pick = av_in_order & (np.cumsum(av_in_order, axis=1) <= m)
     mask = np.zeros((n, S), bool)
     rows = np.broadcast_to(np.arange(n)[:, None], order.shape)
@@ -71,16 +73,22 @@ def contacted(order: np.ndarray, m: int, available: np.ndarray | None = None) ->
     return mask
 
 
-def recall(mask: np.ndarray, truth_shards: np.ndarray) -> np.ndarray:
-    """(n,) recall@k: share of each query's true top-k that lives in a contacted shard."""
-    return mask[np.arange(len(mask))[:, None], truth_shards].mean(axis=1)
+def recall(mask: np.ndarray, truth_shards: np.ndarray, truth_alive: np.ndarray | None = None) -> np.ndarray:
+    """(n,) recall@k: share of each query's true top-k that lives in a contacted shard.
+    truth_alive (n, k) marks chunks still stored somewhere live (hybrid layouts lose parts of shards)."""
+    hit = mask[np.arange(len(mask))[:, None], truth_shards]
+    if truth_alive is not None:
+        hit = hit & truth_alive
+    return hit.mean(axis=1)
 
 
 def gold_hit(mask: np.ndarray, deep_shards: np.ndarray, deep_ids: np.ndarray, chunk_doc: np.ndarray,
-             gold_doc: np.ndarray, k: int) -> tuple[np.ndarray, float]:
+             gold_doc: np.ndarray, k: int, deep_alive: np.ndarray | None = None) -> tuple[np.ndarray, float]:
     """(n,) whether the gold abstract is in the top-k over contacted shards, and the share of queries
     whose deep list had fewer than k reachable entries (those are undercounted)."""
     reach = mask[np.arange(len(mask))[:, None], deep_shards]
+    if deep_alive is not None:
+        reach = reach & deep_alive
     first_k = reach & (np.cumsum(reach, axis=1) <= k)
     hit = (first_k & (chunk_doc[deep_ids] == gold_doc[:, None])).any(axis=1)
     short = float((reach.sum(axis=1) < k).mean())

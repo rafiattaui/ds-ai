@@ -45,6 +45,11 @@ def kmeans(vectors: np.ndarray, S: int, seed: int, iters: int, max_points_per_ce
     return Shards("semantic", a[:, 0].astype(np.int64), centroids.astype(np.float32))
 
 
+def stable_hash(x: np.ndarray) -> np.ndarray:
+    """Public alias: stable 64-bit hash of integer ids."""
+    return _splitmix64(np.asarray(x))
+
+
 def _splitmix64(x: np.ndarray) -> np.ndarray:
     """Stable 64-bit hash (same result on every platform and run, unlike Python's hash())."""
     with np.errstate(over="ignore"):
