@@ -1,0 +1,20 @@
+# Feasibility simulation config. Every value here is a controlled variable: change it only on purpose
+# and the change is recorded in each step's meta_<step>.json.
+seed: 0
+
+data:
+  dataset: qiaojin/PubMedQA
+  root: data
+  subsample: null        # null = all ~211k pqa_artificial docs; an int for quick dev runs
+  n_warmup: 5000         # warm-up questions for measuring w_s / u_s (never test questions)
+  topic_max_df: 0.05     # MeSH terms in more than 5% of docs are too generic to be a topic
+
+embed:
+  model: BAAI/bge-small-en-v1.5
+  max_tokens: 512
+  batch_size: 256
+  device: auto           # cuda on the GB10, cpu elsewhere
+  query_prompt: "Represent this sentence for searching relevant passages: "
+
+truth:
+  k: 10

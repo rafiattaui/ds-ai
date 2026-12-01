@@ -9,3 +9,7 @@ wheels/
 # Virtual environments
 .venv
 claude.md
+
+# Pipeline outputs (regenerate with prep.build)
+data/
+results/
