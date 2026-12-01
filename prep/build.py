@@ -39,6 +39,8 @@ def step_data(cfg, out):
         "n_warmup": len(warmup),
         "n_topics": int(chunks["topic"].nunique()),
         "share_no_topic": float((chunks["topic"] == data.NO_TOPIC).mean()),
+        "share_other_topic": float((chunks["topic"] == data.OTHER_TOPIC).mean()),
+        "largest_topic_share": float(chunks["topic"].value_counts(normalize=True).iloc[0]),
     }
     write_meta(out / "meta_data.json", run_header(cfg, "data", stats=stats))
     print(stats)
@@ -57,15 +59,19 @@ def step_embed(cfg, out):
 
 
 def step_truth(cfg, out):
-    k = cfg["truth"]["k"]
+    k, k_deep = cfg["truth"]["k"], cfg["truth"]["k_deep"]
     device = embed.pick_device(cfg["embed"]["device"])
     corpus = np.load(out / "vectors.npy")
     chunk_doc = pd.read_parquet(out / "chunks.parquet", columns=["doc_id"])["doc_id"].to_numpy()
     stats = {}
     for name, fname in (("test", "ground_truth"), ("warmup", "warmup_truth")):
-        ids, scores = truth.exact_topk(np.load(out / f"{name}_vectors.npy"), corpus, k, device)
+        # Deep list: the exact top-k among any subset of shards is the first k deep entries in that subset,
+        # so the simulation can evaluate routing and failures without re-searching.
+        deep, deep_scores = truth.exact_topk(np.load(out / f"{name}_vectors.npy"), corpus, k_deep, device)
+        ids, scores = deep[:, :k], deep_scores[:, :k]
         np.save(out / f"{fname}.npy", ids)
         np.save(out / f"{fname}_scores.npy", scores)
+        np.save(out / f"{fname}_deep.npy", deep)
         gold = pd.read_parquet(out / f"{name}.parquet", columns=["gold_doc"])["gold_doc"].to_numpy()
         stats[f"{name}_gold_hit@{k}"] = truth.gold_hit_rate(ids, chunk_doc, gold)
     write_meta(out / "meta_truth.json", run_header(cfg, "truth", device=device, stats=stats))

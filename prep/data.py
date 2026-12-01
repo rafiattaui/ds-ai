@@ -48,15 +48,28 @@ def _doc_rows(ds, source: str) -> list[dict]:
     ]
 
 
-def assign_topics(meshes: list[list[str]], max_df: float) -> list[str]:
-    """Most frequent non-generic MeSH term per doc, ignoring terms in more than max_df of docs."""
+OTHER_TOPIC = "(other)"
+
+
+def assign_topics(meshes: list[list[str]], max_df: float, top_n: int) -> list[str]:
+    """Coarse topic per doc.
+
+    Vocabulary = the top_n most frequent MeSH terms that are not generic and appear in at most max_df
+    of docs. Each doc gets the most frequent vocabulary term it carries; docs with none get "(other)",
+    docs with no MeSH terms at all get "(none)". A small fixed vocabulary keeps topics large enough for
+    Zipf skew and worst-topic recall to be meaningful.
+    """
     df = Counter(t for ms in meshes for t in set(ms))
     limit = max_df * len(meshes)
+    ranked = sorted((t for t in df if t not in GENERIC_MESH and df[t] <= limit), key=lambda t: (-df[t], t))
+    vocab = set(ranked[:top_n])
     topics = []
     for ms in meshes:
-        cands = [t for t in ms if t not in GENERIC_MESH and df[t] <= limit]
-        # Highest document frequency -> coarse, well-populated topics; ties broken by name for determinism.
-        topics.append(max(cands, key=lambda t: (df[t], t)) if cands else NO_TOPIC)
+        if not ms:
+            topics.append(NO_TOPIC)
+            continue
+        cands = [t for t in ms if t in vocab]
+        topics.append(max(cands, key=lambda t: (df[t], t)) if cands else OTHER_TOPIC)
     return topics
 
 
@@ -89,7 +102,7 @@ def build(cfg: dict, rng: np.random.Generator, count_tokens: Callable[[str], int
         artificial = [artificial[i] for i in keep]
 
     docs = labeled + artificial
-    topics = assign_topics([d["meshes"] for d in docs], dcfg["topic_max_df"])
+    topics = assign_topics([d["meshes"] for d in docs], dcfg["topic_max_df"], dcfg["topic_top_n"])
     for d, t in zip(docs, topics):
         d["topic"] = t
     topic_of = {d["doc_id"]: d["topic"] for d in docs}

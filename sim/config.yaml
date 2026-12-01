@@ -8,6 +8,7 @@ data:
   subsample: null        # null = all ~211k pqa_artificial docs; an int for quick dev runs
   n_warmup: 5000         # warm-up questions for measuring w_s / u_s (never test questions)
   topic_max_df: 0.05     # MeSH terms in more than 5% of docs are too generic to be a topic
+  topic_top_n: 50        # topic vocabulary size; docs with no vocabulary term -> "(other)"
 
 embed:
   model: BAAI/bge-small-en-v1.5
@@ -18,3 +19,37 @@ embed:
 
 truth:
   k: 10
+  k_deep: 100            # deep exact list; lets the sim evaluate any shard subset without re-searching
+
+sharding:
+  S: [16, 32, 64]        # shards (fixed across N; S >> N gives placement freedom)
+  kmeans_iters: 25
+  max_points_per_centroid: 2048   # k-means training sample cap (faiss)
+
+sim:
+  results: results/sim
+  recall_target: 0.95    # healthy recall@k every strategy must reach before comparing cost
+  q2:
+    S: 32
+    m: null              # null = smallest m reaching recall_target on the warm-up set
+    zipf: [0.0, 0.8, 1.2]   # 0 = uniform queries
+    nodes: [4, 8]
+    budgets: [1.5, 2.0, 3.0]  # storage as a multiple of the corpus (in vectors)
+    p: 0.1               # per-node failure probability in the allocator's model
+    beta: 0.0            # load-balance weight (sensitivity sweep later)
+  q3:
+    S: 32
+    m: null              # null = smallest m reaching recall_target on the warm-up set
+    zipf: [0.0, 0.8, 1.2]
+    nodes: [4, 8]
+    budgets: [1.0, 1.25, 1.5, 1.75, 2.0, 2.5]   # fine grid: where does smart allocation stop helping?
+    p: 0.1
+    beta: 0.0
+
+llm:
+  url: http://localhost:11434   # Ollama
+  model: llama3.1:8b
+  n_questions: 200
+  top_k_context: 5              # retrieved chunks given to the LLM
+  temperature: 0
+  timeout_s: 120
