@@ -1,0 +1,8 @@
+# Keep the build context small: layouts are mounted as volumes, never copied into images.
+.venv/
+.git/
+data/
+results/
+paper/
+**/__pycache__/
+*.pyc

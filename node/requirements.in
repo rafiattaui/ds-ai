@@ -1,0 +1,6 @@
+# Shard node runtime deps only (no torch/datasets). Pinned for linux/aarch64 by:
+#   uv pip compile node/requirements.in -o node/requirements.txt --python-platform aarch64-unknown-linux-gnu --python-version 3.13
+faiss-cpu
+numpy
+fastapi
+uvicorn
