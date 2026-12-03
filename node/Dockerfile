@@ -4,8 +4,9 @@
 #       -v $PWD/data/full/configs/hybrid_N4:/layout:ro ds-ai-node
 FROM python:3.13-slim
 
-# faiss-cpu uses OpenMP
-RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 curl \
+# libgomp1: faiss-cpu uses OpenMP. curl: healthcheck. iproute2: `tc netem` for fault injection
+# (needs cap_add NET_ADMIN, set by experiments/cluster.py).
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 curl iproute2 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

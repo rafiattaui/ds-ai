@@ -13,3 +13,6 @@ claude.md
 # Pipeline outputs (regenerate with prep.build)
 data/
 results/
+
+# Generated cluster files (absolute host paths)
+experiments/generated/
