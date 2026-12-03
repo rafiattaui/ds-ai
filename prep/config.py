@@ -53,8 +53,7 @@ def run_header(cfg: dict, step: str, **extra) -> dict:
         "step": step,
         "time_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit": _git_commit(),
-        "host": platform.node(),
-        "machine": platform.machine(),
+        "machine": platform.machine(),  # architecture only; no hostname (the repo is public)
         "config": cfg,
         **extra,
     }
