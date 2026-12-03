@@ -57,6 +57,19 @@ def stripe_backups(assign: np.ndarray, homes: np.ndarray, backed: np.ndarray, n_
     return node
 
 
+def place_hybrid(assign: np.ndarray, r, sizes, n_nodes: int, *, load=None) -> tuple["Placement", np.ndarray]:
+    """Hybrid layout from an allocation r (same storage accounting as replicas: sum r_s * c_s):
+        r_s = 1   primary only
+        r_s = 2   primary + backup striped over the other N-1 nodes (interleaved declustering)
+        r_s >= 3  primary + striped backup + (r_s - 2) extra FULL replicas (for hot-shard load)
+    Returns (placement of full copies, primary first; backup node per chunk or -1)."""
+    r = np.asarray(r, dtype=np.int64)
+    full = np.where(r >= 3, r - 1, 1)
+    pl = place(full, sizes, n_nodes, load=load)
+    homes = np.array([ns[0] for ns in pl.nodes])
+    return pl, stripe_backups(assign, homes, r >= 2, n_nodes)
+
+
 def fallback_neighbours(centroids: np.ndarray) -> np.ndarray:
     """For each shard, the shard with the most similar centroid (cosine). Fixed per shard."""
     c = centroids / np.linalg.norm(centroids, axis=1, keepdims=True)

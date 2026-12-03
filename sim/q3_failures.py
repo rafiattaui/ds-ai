@@ -39,7 +39,7 @@ import pandas as pd
 
 from prep import allocator
 from prep.config import data_dir, load_config
-from prep.placement import fallback_neighbours, place, stripe_backups
+from prep.placement import fallback_neighbours, place, place_hybrid
 from prep.sharding import load_or_build
 from sim import common
 from sim.q2_value import failure_levels, shard_values
@@ -110,18 +110,6 @@ def evaluate(layout, test, chunk_doc, k, weights, N, kd):
     }
 
 
-def hybrid(sem, r, sizes, N, w):
-    """Hybrid layout from an allocation r (same storage accounting as replicas: sum r_s * c_s):
-        r_s = 1   primary only
-        r_s = 2   primary + backup striped over the other N-1 nodes (interleaved declustering)
-        r_s >= 3  primary + striped backup + (r_s - 2) extra FULL replicas (for hot-shard load)
-    """
-    full = np.where(r >= 3, r - 1, 1)
-    pl = place(full, sizes, N, load=w)
-    homes = np.array([ns[0] for ns in pl.nodes])
-    return pl, stripe_backups(sem.assign, homes, r >= 2, N)
-
-
 def build_layouts(corpus, sem, hsh, m, w, u, sizes_sem, sizes_hash, N, factor, q3, seed):
     """All layouts for one (N, budget). Returns {name: dict(shards, placement, order, m, r, w, u)}."""
     test_v = corpus.test.vectors
@@ -152,7 +140,7 @@ def build_layouts(corpus, sem, hsh, m, w, u, sizes_sem, sizes_hash, N, factor, q
 
     # Hybrid: semantic primary + striped backup. Below 2x the allocator picks which shards get a backup.
     for name, r in (("hyb_uniform", specs["sem_uniform"][0]), ("hyb_smart", specs["sem_smart"][0])):
-        pl, stripe = hybrid(sem, r, sizes_sem, N, w)
+        pl, stripe = place_hybrid(sem.assign, r, sizes_sem, N, load=w)
         layouts[name] = dict(shards=sem, order=sem_order, m=m, r=r, w=w, u=None, placement=pl, stripe=stripe)
     return layouts
 

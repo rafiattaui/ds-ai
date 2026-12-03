@@ -1,0 +1,18 @@
+# (c) semantic primary + interleaved-declustered (striped) backup
+# Export: uv run python -m prep.export --config sim/config.yaml --layout experiments/layouts/hybrid.yaml [--nodes N] [--verify]
+nodes: 4
+layout:
+  placement: semantic          # hash | semantic
+  backup: striped             # replica | striped
+  allocator: uniform          # uniform | popularity | irreplaceability | smart
+  shards: 32              # S; same shards as the simulation (cached per S and seed)
+  budget_vectors: 2.0     # stored vectors as a multiple of the corpus; equal for every strategy
+  beta: 0.0               # load term (> 0 buys hot full replicas above 2x)
+  p: 0.1                  # failure probability in the allocator's heuristic model
+  zipf: 0.0               # skew of the warm-up queries used to measure w_s / u_s
+  measure_m: null         # fan-out for w_s / u_s; null = smallest m reaching sim.recall_target on warm-up
+hnsw:
+  M: 16
+  ef_construction: 200
+  ef_search: 64
+  threads: null           # null = all cores; 1 = bit-exact graphs (slower)
