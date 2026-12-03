@@ -9,26 +9,37 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
 from cluster import assign_cores, compose_yaml, parse_cpus  # noqa: E402
 
-# GB10-like: 10 fast + 10 efficient cores.
-GB10 = {c: (3_900_000 if c < 10 else 2_800_000) for c in range(20)}
+# The real GB10 (from `cluster.py cores`): two clusters of 10; in each, cores 0-4 efficient, 5-9 fast.
+FAST = {5, 6, 7, 8, 9, 15, 16, 17, 18, 19}
+GB10 = {c: (3_900_000 if c in FAST else 2_810_000) for c in range(20)}
+CLUSTERS = {c: c // 10 for c in range(20)}
 
 
 def test_parse_cpus():
     assert parse_cpus("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
 
 
-def test_fastest_cores_first_and_disjoint():
-    cores, free, warns = assign_cores(4, 2, GB10, reserve=2)
-    flat = [c for cs in cores for c in cs]
-    assert len(set(flat)) == 8 and all(c < 10 for c in flat)  # all on fast cores
-    assert warns == [] and len(free) == 12
+def test_fast_cores_and_never_split_a_node_across_clusters():
+    cores, free, warns = assign_cores(4, 2, GB10, reserve=2, clusters=CLUSTERS)
+    assert cores == [[5, 6], [7, 8], [15, 16], [17, 18]]  # not [9, 15], which spans clusters
+    assert all(CLUSTERS[cs[0]] == CLUSTERS[cs[1]] for cs in cores)
+    assert free[:2] == [9, 19]  # fastest free cores first, for the router and load generator
+    assert warns == []
 
 
 def test_warns_when_nodes_span_core_types():
-    _, _, warns = assign_cores(8, 2, GB10, reserve=2)  # 16 cores > 10 fast ones
+    _, _, warns = assign_cores(8, 2, GB10, reserve=2, clusters=CLUSTERS)  # 16 cores > 10 fast ones
     assert any("core types" in w for w in warns)
-    cores, _, warns = assign_cores(8, 1, GB10, reserve=2)  # 1 core each fits on fast cores
-    assert warns == [] and all(c < 10 for cs in cores for c in cs)
+    cores, _, warns = assign_cores(8, 1, GB10, reserve=2, clusters=CLUSTERS)  # 1 core each fits on fast
+    assert warns == [] and all(c in FAST for cs in cores for c in cs)
+
+
+def test_falls_back_to_crossing_clusters_with_a_warning():
+    # 3 fast cores per cluster, 2 per node, 3 nodes: the third node must take one core from each cluster.
+    speeds = {0: 3, 1: 3, 2: 3, 10: 3, 11: 3, 12: 3}
+    cl = {c: c // 10 for c in speeds}
+    cores, _, warns = assign_cores(3, 2, speeds, reserve=0, clusters=cl)
+    assert len(cores) == 3 and any("span CPU clusters" in w for w in warns)
 
 
 def test_too_many_cores_fails():

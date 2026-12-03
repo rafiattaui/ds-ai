@@ -41,14 +41,18 @@ PROJECT = "dsai"
 # --------------------------------------------------------------------------------------------- CPU cores
 
 
-def cpu_speeds() -> dict[int, int]:
-    """{cpu id: max kHz} for the CPUs this process may use. Linux only; elsewhere all speeds are 0."""
+def cpu_topology() -> tuple[dict[int, int], dict[int, int]]:
+    """({cpu: max kHz}, {cpu: cluster id}) for the CPUs this process may use. Linux only; elsewhere 0s.
+    Cores in one cluster share a cache (the GB10 has two clusters, each with 5 fast + 5 efficient cores)."""
     cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 1))
-    speeds = {}
+    speeds, clusters = {}, {}
     for c in cpus:
-        f = Path(f"/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")
+        base = Path(f"/sys/devices/system/cpu/cpu{c}")
+        f = base / "cpufreq" / "cpuinfo_max_freq"
         speeds[c] = int(f.read_text()) if f.exists() else 0
-    return speeds
+        cl = base / "topology" / "cluster_id"
+        clusters[c] = int(cl.read_text()) if cl.exists() else 0
+    return speeds, clusters
 
 
 def parse_cpus(spec: str) -> list[int]:
@@ -61,23 +65,50 @@ def parse_cpus(spec: str) -> list[int]:
 
 
 def assign_cores(n_nodes: int, per_node: int, speeds: dict[int, int], reserve: int,
-                 explicit: list[int] | None = None) -> tuple[list[list[int]], list[int], list[str]]:
-    """Give each node `per_node` dedicated cores, fastest first. Returns (cores per node, free cores, warnings)."""
-    order = explicit if explicit is not None else sorted(speeds, key=lambda c: (-speeds[c], c))
-    need = n_nodes * per_node
+                 explicit: list[int] | None = None,
+                 clusters: dict[int, int] | None = None) -> tuple[list[list[int]], list[int], list[str]]:
+    """Give each node `per_node` dedicated cores: fastest core type first, and a node's cores never split
+    across CPU clusters when that can be avoided. Returns (cores per node, free cores, warnings)."""
     warnings = []
-    if need > len(order):
-        raise SystemExit(f"{n_nodes} nodes x {per_node} cores = {need} cores, only {len(order)} available")
-    if explicit is None and need + reserve > len(order):
-        warnings.append(f"only {len(order) - need} cores left for router/loadgen (wanted {reserve})")
-    nodes = [order[i * per_node:(i + 1) * per_node] for i in range(n_nodes)]
-    used_speeds = {speeds.get(c, 0) for c in order[:need]}
+    need = n_nodes * per_node
+    total = len(explicit) if explicit is not None else len(speeds)
+    if need > total:
+        raise SystemExit(f"{n_nodes} nodes x {per_node} cores = {need} cores, only {total} available")
+
+    if explicit is not None:
+        nodes = [explicit[i * per_node:(i + 1) * per_node] for i in range(n_nodes)]
+        free = explicit[need:]
+    else:
+        if need + reserve > total:
+            warnings.append(f"only {total - need} cores left for router/loadgen (wanted {reserve})")
+        clusters = clusters or {c: 0 for c in speeds}
+        # Groups of identical cores (same speed, same cluster), fastest groups first.
+        groups: dict[tuple[int, int], list[int]] = {}
+        for c in sorted(speeds):
+            groups.setdefault((-speeds[c], clusters[c]), []).append(c)
+        nodes, leftovers = [], []
+        for key in sorted(groups):
+            g = groups[key]
+            while len(nodes) < n_nodes and len(g) >= per_node:
+                nodes.append(g[:per_node])
+                g = g[per_node:]
+            leftovers.append(g)
+        free = [c for g in leftovers for c in g]
+        if len(nodes) < n_nodes:  # fragments left: fill the rest fastest-first, crossing clusters
+            warnings.append("some nodes' cores span CPU clusters (not enough whole groups)")
+            free.sort(key=lambda c: (-speeds[c], c))
+            while len(nodes) < n_nodes:
+                nodes.append(free[:per_node])
+                free = free[per_node:]
+        free.sort(key=lambda c: (-speeds[c], c))  # router/loadgen should take the fastest free cores
+
+    used_speeds = {speeds.get(c, 0) for cs in nodes for c in cs}
     if len(used_speeds) > 1:
         warnings.append(
             f"nodes span {len(used_speeds)} core types (max kHz {sorted(used_speeds, reverse=True)}): nodes will "
             "not be equally fast. Use fewer cores per node (e.g. --cores-per-node 1) or fewer nodes so all fit "
             "on one core type.")
-    return nodes, order[need:], warnings
+    return nodes, free, warnings
 
 
 # --------------------------------------------------------------------------------------------- compose file
@@ -140,9 +171,9 @@ def cmd_up(a) -> None:
     layout_dir = Path(a.layout).resolve()
     man = load_manifest(layout_dir)
     N = man["nodes_count"]
-    speeds = cpu_speeds()
+    speeds, clusters = cpu_topology()
     cores, free, warns = assign_cores(N, a.cores_per_node, speeds, a.reserve,
-                                      parse_cpus(a.cpus) if a.cpus else None)
+                                      parse_cpus(a.cpus) if a.cpus else None, clusters)
     for w in warns:
         print(f"WARNING: {w}")
 
@@ -236,12 +267,14 @@ def cmd_down(a) -> None:
 
 
 def cmd_cores(_a) -> None:
-    speeds = cpu_speeds()
-    groups: dict[int, list[int]] = {}
-    for c, s in speeds.items():
-        groups.setdefault(s, []).append(c)
-    for s in sorted(groups, reverse=True):
-        print(f"  max {s / 1e6:.2f} GHz: {len(groups[s])} cores {groups[s]}" if s else f"  unknown speed: {groups[s]}")
+    speeds, clusters = cpu_topology()
+    groups: dict[tuple[int, int], list[int]] = {}
+    for c in sorted(speeds):
+        groups.setdefault((speeds[c], clusters[c]), []).append(c)
+    for (s, cl) in sorted(groups, key=lambda k: (-k[0], k[1])):
+        g = groups[(s, cl)]
+        speed = f"max {s / 1e6:.2f} GHz" if s else "unknown speed"
+        print(f"  {speed}, cluster {cl}: {len(g)} cores {g}")
 
 
 def main(argv=None):
