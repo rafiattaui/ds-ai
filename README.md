@@ -155,7 +155,10 @@ Useful options:
 - `--subsample 2000 --backend process` runs on a laptop without Docker, using plain local processes
   and the small data.
 
-Re-print a report any time with `uv run python analysis/scenario_report.py <run.jsonl>`.
+- `--layouts semantic,hybrid` runs only some layouts (e.g. to redo part of a run).
+
+Re-print a report any time with `uv run python analysis/scenario_report.py <run.jsonl>`. Give it several
+`run.jsonl` files of the same scenario to report them together (each layout may appear in only one).
 
 To run the router as a standalone service instead:
 ```bash

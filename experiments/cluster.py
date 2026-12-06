@@ -41,10 +41,17 @@ PROJECT = "dsai"
 # --------------------------------------------------------------------------------------------- CPU cores
 
 
+def online_cpus() -> list[int]:
+    """Every CPU on the machine. Deliberately NOT this process's affinity: the scenario runner pins itself
+    to the router's cores, and container placement must still see all cores."""
+    f = Path("/sys/devices/system/cpu/online")
+    return parse_cpus(f.read_text().strip()) if f.exists() else list(range(os.cpu_count() or 1))
+
+
 def cpu_topology() -> tuple[dict[int, int], dict[int, int]]:
-    """({cpu: max kHz}, {cpu: cluster id}) for the CPUs this process may use. Linux only; elsewhere 0s.
+    """({cpu: max kHz}, {cpu: cluster id}) for every online CPU. Linux only; elsewhere 0s.
     Cores in one cluster share a cache (the GB10 has two clusters, each with 5 fast + 5 efficient cores)."""
-    cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 1))
+    cpus = online_cpus()
     speeds, clusters = {}, {}
     for c in cpus:
         base = Path(f"/sys/devices/system/cpu/cpu{c}")

@@ -1,6 +1,8 @@
 """Metrics for a scenario run, computed from the raw per-query log (never during the run).
 
     uv run python analysis/scenario_report.py results/scenarios/kill2_N4/full/<timestamp>/run.jsonl
+    uv run python analysis/scenario_report.py <run1.jsonl> <run2.jsonl>   # combine runs of the same scenario
+                                                                          # (e.g. layouts rerun separately)
 
 Per layout and phase:
     recall@k vs the exact ground truth, 10th-percentile and worst topic recall, gold-abstract hit,
@@ -129,9 +131,28 @@ def simulate_same_sets(cfg: dict, data: Path, sc: dict, sets_by_layout: dict) ->
     return out
 
 
-def report(run_file: Path, config: str = "sim/config.yaml", subsample: int | None = None) -> dict:
-    run_file = Path(run_file)
-    header, df, events = load_run(run_file)
+def load_runs(run_files: list[Path]) -> tuple[dict, pd.DataFrame, list[dict]]:
+    """Combine runs of one scenario. Each layout must come from exactly one run (no silent mixing)."""
+    header, frames, events = None, [], []
+    for f in run_files:
+        h, df, ev = load_run(f)
+        if header is None:
+            header = h
+        elif h["scenario"]["name"] != header["scenario"]["name"]:
+            raise SystemExit(f"{f}: scenario {h['scenario']['name']!r}, expected {header['scenario']['name']!r}")
+        seen = {L for fr in frames for L in fr["layout"].unique()}
+        clash = seen & set(df["layout"].unique())
+        if clash:
+            raise SystemExit(f"{f}: layouts {sorted(clash)} already come from an earlier run file")
+        frames.append(df)
+        events += ev
+    return header, pd.concat(frames, ignore_index=True), events
+
+
+def report(run_files, config: str = "sim/config.yaml", subsample: int | None = None) -> dict:
+    run_files = [Path(f) for f in (run_files if isinstance(run_files, (list, tuple)) else [run_files])]
+    run_file = run_files[-1]
+    header, df, events = load_runs(run_files)
     sc = header["scenario"]
     cfg = load_config(config, subsample)
     data = data_dir(cfg)
@@ -191,8 +212,8 @@ def _print(summary: dict, sim: dict, sc: dict) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("run_file")
+    ap.add_argument("run_files", nargs="+")
     ap.add_argument("--config", default="sim/config.yaml")
     ap.add_argument("--subsample", type=int, default=None)
     a = ap.parse_args()
-    report(Path(a.run_file), a.config, a.subsample)
+    report([Path(f) for f in a.run_files], a.config, a.subsample)

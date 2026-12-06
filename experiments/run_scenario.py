@@ -151,7 +151,9 @@ async def wait_for(cond, timeout: float, step: float = 0.05) -> float:
 async def run_layout(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors, qids, cluster, log) -> None:
     N, k, conc = sc["nodes"], sc["k"], sc["concurrency"]
     urls = cluster.up()
-    if cluster.free_cores and hasattr(os, "sched_setaffinity"):
+    pinned = cluster.free_cores and hasattr(os, "sched_setaffinity")
+    original_cores = os.sched_getaffinity(0) if pinned else None
+    if pinned:
         os.sched_setaffinity(0, cluster.free_cores[:2])  # router + traffic on the fastest free cores
     limits = httpx.Limits(max_connections=64, max_keepalive_connections=64)
     clients = [httpx.AsyncClient(base_url=u, timeout=rt.request_timeout_s, limits=limits) for u in urls]
@@ -186,6 +188,8 @@ async def run_layout(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors
         await router.close()
         await asyncio.gather(*(c.aclose() for c in clients))
         cluster.down()
+        if original_cores:
+            os.sched_setaffinity(0, original_cores)  # the next layout's router gets its own free cores
 
 
 def main():

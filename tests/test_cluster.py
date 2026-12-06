@@ -19,6 +19,17 @@ def test_parse_cpus():
     assert parse_cpus("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
 
 
+def test_topology_ignores_this_process_affinity(monkeypatch):
+    """Regression: the scenario runner pins itself to 2 cores; node placement must still see every core."""
+    import os
+
+    import cluster
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {18, 19}, raising=False)
+    cpus = cluster.online_cpus()
+    assert cpus != [18, 19] and len(cpus) == len(set(cpus)) >= min(3, os.cpu_count() or 1)
+
+
 def test_fast_cores_and_never_split_a_node_across_clusters():
     cores, free, warns = assign_cores(4, 2, GB10, reserve=2, clusters=CLUSTERS)
     assert cores == [[5, 6], [7, 8], [15, 16], [17, 18]]  # not [9, 15], which spans clusters
