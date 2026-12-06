@@ -1,0 +1,36 @@
+# Scenario 2: half the cluster dies. 8 nodes, 2x storage, 4 nodes killed at once.
+# This is where the simulation showed the hybrid's big topic-level gain (sim Q3, N=8, k=4, 2x):
+#   10th-pct topic recall: hash 0.727, semantic 0.530, hybrid 0.619; worst topic 0.612 / 0.224 / 0.418.
+#
+# Export the 8-node layouts first:
+#   for L in hash semantic hybrid; do
+#     uv run python -m prep.export --config sim/config.yaml --layout experiments/layouts/$L.yaml --nodes 8 --verify
+#   done
+# Run (all 70 failure sets, ~1 h on the GB10; use tmux):
+#   uv run python experiments/run_scenario.py experiments/scenarios/kill4_N8.yaml
+# Quick check with a seeded sample of failure sets (means then only approximate the simulation's):
+#   uv run python experiments/run_scenario.py experiments/scenarios/kill4_N8.yaml --sample-sets 10
+name: kill4_N8
+layouts: [hash, semantic, hybrid]   # data/<run>/configs/<layout>_N8
+nodes: 8
+k: 10
+concurrency: 8
+healthy_passes: 1
+failures:
+  kill: 4                          # half the nodes, at the same time
+  sets: all                        # every combination: C(8,4) = 70, like the simulation
+  settle_s: 3.0
+runtime:                           # identical to kill2_N4
+  p2c: true
+  retry: true
+  hedge: false
+  fallback: true
+  degraded_path: true
+  self_healing: false
+  heartbeat_s: 0.5
+  misses: 3
+  request_timeout_s: 2.0
+cluster:
+  backend: docker
+  cores_per_node: 1                # 8 nodes x 2 cores would not fit on the 10 fast cores; 1 fast core each
+                                   # keeps every node identical, and leaves fast cores for the router

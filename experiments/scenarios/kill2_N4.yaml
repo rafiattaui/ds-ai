@@ -1,0 +1,29 @@
+# Scenario 1: does the real system reproduce the simulation?
+# 4 nodes, 2x storage, every test question answered healthy, then with 2 of 4 nodes dead.
+# Every pair of dead nodes is tried (6 pairs), so results compare directly with sim Q3 (N=4, k=2, 2x).
+#
+#   uv run python experiments/run_scenario.py experiments/scenarios/kill2_N4.yaml
+#   uv run python experiments/run_scenario.py experiments/scenarios/kill2_N4.yaml --subsample 2000 --backend process
+name: kill2_N4
+layouts: [hash, semantic, hybrid]   # data/<run>/configs/<layout>_N<nodes>; export them first (prep.export)
+nodes: 4
+k: 10
+concurrency: 8                     # queries in flight at once (fixed across layouts)
+healthy_passes: 1                  # passes over all 1,000 test questions with every node up
+failures:
+  kill: 2                          # nodes killed at the same time
+  sets: all                        # every combination (C(4,2) = 6), like the simulation; or e.g. [[1, 2]]
+  settle_s: 3.0                    # extra wait after the router marks them down, before measuring
+runtime:                           # router feature flags, identical for every layout
+  p2c: true
+  retry: true
+  hedge: false                     # week 11
+  fallback: true
+  degraded_path: true
+  self_healing: false              # week 11; nodes are revived between failure sets instead
+  heartbeat_s: 0.5
+  misses: 3
+  request_timeout_s: 2.0
+cluster:
+  backend: docker                  # docker (GB10) | process (plain local processes, no Docker needed)
+  cores_per_node: 2

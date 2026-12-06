@@ -34,8 +34,8 @@ storage cost?
 |---|---|---|
 | 9 | Data, embeddings, ground truth, feasibility simulation | Done |
 | 10 | Export layouts, shard node, Docker cluster | Done |
-| 10 | Router (routing, failure detection, backup path) | Next |
-| 11 | Hedging, self-healing, fault injection, load generator | Planned |
+| 10 | Router (routing, failure detection, backup path), first failure scenario | Done |
+| 11 | Hedging, self-healing, more scenarios (network delay, N=8, skew) | Next |
 | 12 | Experiments, LLM accuracy runs, charts | Planned |
 | 13 | Report, paper, presentation | Planned |
 
@@ -53,6 +53,8 @@ An offline simulation on all 212k PubMedQA abstracts, comparing layouts at the *
   0.79 with the correct abstract, so failures will show up in answer quality.
 
 Building the real indexes (FAISS HNSW) confirmed the simulation: recall dropped by only 0.1–0.6 points.
+The first failure scenario on the real system (router + nodes, 2 of 4 nodes killed, small test data)
+reproduced the simulation's numbers for all three layouts.
 
 ---
 
@@ -62,6 +64,9 @@ Building the real indexes (FAISS HNSW) confirmed the simulation: recall dropped 
 PubMedQA ─► 1. build ─► vectors + answer key ─┬─► 2. simulate ─► results/sim/      (does the design work?)
                                               └─► 3. export ──► layouts on disk ─► 4. cluster of nodes
                                                                 (manifest + indexes)    (Docker containers)
+                                                                                           ▲
+                                                 6. scenario ─► 5. router ─────────────────┘
+                                                 (traffic + node kills, logs every query)
 ```
 
 1. **Build** downloads PubMedQA, splits it into chunks, turns each chunk into a vector with an
@@ -72,9 +77,11 @@ PubMedQA ─► 1. build ─► vectors + answer key ─┬─► 2. simulate �
    search index file for every shard and backup piece. `manifest.json` describes everything.
 4. **Cluster** starts one Docker container per node. Each container loads only its own shards and
    backup pieces and answers search requests over HTTP.
-
-The **router** (next) will sit in front of the nodes: it picks the closest shards for each query,
-detects dead nodes, and switches to backup pieces when needed.
+5. **Router** sits in front of the nodes. For each query it picks the closest shards, sends one request
+   per node, and merges the results. It checks every node's health twice a second; when a node dies,
+   its shards are answered from the backup pieces on the other nodes (plus one extra nearby shard).
+6. **Scenarios** run real traffic against the cluster while killing nodes, log every query, and a
+   report turns the log into recall, topic recall, latency and cost numbers.
 
 ---
 
@@ -126,6 +133,35 @@ uv run python experiments/cluster.py down   data/full/configs/hybrid_N4
 ```
 Nodes are reachable at `http://127.0.0.1:8100`, `8101`, … Each is pinned to its own fast CPU cores.
 
+### 5. Run a failure scenario
+```bash
+uv run python experiments/run_scenario.py experiments/scenarios/kill2_N4.yaml
+```
+For each layout it starts the cluster, answers all 1,000 test questions, then kills every possible pair
+of nodes in turn and answers them again. It prints a report and saves the full log under
+`results/scenarios/`. The report also re-runs the simulation on exactly the same failures, so you can
+see that the real system and the simulation agree.
+
+| Scenario | Nodes | Killed at once | Failure sets | Notes |
+|---|---|---|---|---|
+| `kill2_N4.yaml` | 4 (2 cores each) | 2 | all 6 | first check against the simulation |
+| `kill4_N8.yaml` | 8 (1 core each) | 4 | all 70 (~1 h) | half the cluster down; where the hybrid's gain is largest |
+
+`kill4_N8` needs the 8-node layouts: run step 3 again with `--nodes 8`.
+
+Useful options:
+- `--sample-sets 10` tries only 10 random failure sets: much faster, still checked against the
+  simulation on those same sets, but not an average over every possible failure.
+- `--subsample 2000 --backend process` runs on a laptop without Docker, using plain local processes
+  and the small data.
+
+Re-print a report any time with `uv run python analysis/scenario_report.py <run.jsonl>`.
+
+To run the router as a standalone service instead:
+```bash
+LAYOUT_DIR=data/full/configs/hybrid_N4 ENDPOINTS=experiments/generated/hybrid_N4.endpoints.json   uv run uvicorn --factory router.app:from_env --port 8000
+```
+
 ---
 
 ## Repository layout
@@ -141,14 +177,18 @@ prep/                 offline pipeline
   build.py, export.py   command-line entry points
 sim/                  feasibility simulation (Q1–Q4), config.yaml, run_all.sh
 node/                 shard node service (FastAPI) + Dockerfile
+router/               query router: core.py (routing, health checks, backup path), app.py (service)
 experiments/
   layouts/              hash.yaml, semantic.yaml, hybrid.yaml
+  scenarios/            failure scenarios (kill2_N4.yaml)
   cluster.py            start/stop/kill nodes with Docker Compose
+  run_scenario.py       run a scenario: traffic + node kills, one log line per query
+analysis/             scenario_report.py: metrics from a scenario log
 tests/                unit tests (uv run pytest)
 data/, results/       generated outputs (not in git)
 ```
 
-Planned: `router/`, `controller/` (self-healing), `loadgen/`, `analysis/`, `paper/`.
+Planned: `controller/` (self-healing), `paper/`.
 
 ---
 
