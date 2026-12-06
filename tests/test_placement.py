@@ -76,3 +76,12 @@ def test_available():
 def test_fallback_neighbours():
     c = np.array([[1, 0], [0.9, 0.1], [0, 1], [0.1, 0.9]], dtype=float)
     assert fallback_neighbours(c).tolist() == [1, 0, 3, 2]
+
+
+def test_uniform_two_copies_form_mirrored_pairs():
+    """Greedy least-loaded placement of 2 copies per shard pairs nodes (0,1), (2,3), ...: both members of a
+    pair always have equal load and storage, so every shard lands on one pair. heal_N8 relies on this."""
+    rng = np.random.default_rng(0)
+    for sizes in (np.full(32, 100), rng.integers(50, 500, size=32)):
+        p = place(np.full(32, 2), sizes, 8)
+        assert {tuple(sorted(c)) for c in p.nodes} <= {(0, 1), (2, 3), (4, 5), (6, 7)}
