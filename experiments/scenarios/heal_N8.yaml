@@ -1,0 +1,37 @@
+# Scenario 4: what does self-healing buy? Two nodes fail one after the other, with time in between.
+# Without healing, the second failure meets a cluster that still lacks the first node's data (shards whose
+# copies/pieces sat on both nodes are lost). With healing, the controller rebuilds the first node's data on
+# the survivors before the second failure, so the cluster survives it like a single failure.
+# Hybrid rebuilds primaries from pieces on ALL survivors in parallel; replica layouts copy from one node.
+#
+#   uv run python experiments/run_scenario.py experiments/scenarios/heal_N8.yaml                         # healing on
+#   uv run python experiments/run_scenario.py experiments/scenarios/heal_N8.yaml --runtime self_healing=false
+name: heal_N8
+layouts: [hash, semantic, hybrid]   # the 2x, 8-node layouts from kill4_N8
+nodes: 8
+k: 10
+concurrency: 8
+traffic:
+  zipf: 0.0
+failures:
+  mode: sequential
+  sequences: [[1, 6], [3, 4], [0, 5]]   # kill the first node, gap_s later the second (fresh cluster each)
+  healthy_s: 5                     # healthy traffic before the first failure
+  gap_s: 25                        # time between the two failures (healing must finish within it)
+  observe_s: 15                    # traffic after the second failure
+healing:
+  down_for_s: 3.0                  # a node must be down this long before its data is rebuilt
+  parallel: 4                      # shards rebuilt at once
+runtime:
+  p2c: true
+  retry: true
+  hedge: false
+  fallback: true
+  degraded_path: true
+  self_healing: true
+  heartbeat_s: 0.5
+  misses: 3
+  request_timeout_s: 2.0
+cluster:
+  backend: docker
+  cores_per_node: 1

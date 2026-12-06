@@ -4,12 +4,16 @@
     uv run python analysis/scenario_report.py <run1.jsonl> <run2.jsonl>   # combine runs of the same scenario
                                                                           # (e.g. layouts rerun separately)
 
-Per layout and phase:
-    recall@k vs the exact ground truth, 10th-percentile and worst topic recall, gold-abstract hit,
-    p50 / p99 latency, shards and nodes contacted per query, degraded and lost shards per query.
+Kill-set scenarios, per layout and phase: recall@k vs the exact ground truth, 10th-percentile and worst topic
+recall, gold-abstract hit, p50 / p99 latency, shards and nodes per query, degraded / lost shards, hedges.
 The FAILED phase is computed per set of dead nodes, then averaged over sets (same as sim Q3). The simulation
-is then re-run on exactly the same failure sets, so real and simulated numbers compare one to one.
-Writes summary.json next to the run file.
+is then re-run on exactly the same failure sets, from each layout's exported manifest and weighted by the
+traffic actually sent, so real and simulated numbers compare one to one.
+
+Sequential scenarios (self-healing), per layout averaged over sequences: the same metrics in time windows
+(healthy, after the 1st failure before / after healing finished, after the 2nd failure), plus detection
+time, healing time, shards rebuilt, data moved and data lost.
+Writes summary.json next to the (last) run file.
 """
 
 from __future__ import annotations
@@ -31,6 +35,9 @@ from prep.data import NO_TOPIC, OTHER_TOPIC  # noqa: E402
 BACKGROUND = {NO_TOPIC, OTHER_TOPIC}
 
 
+# --------------------------------------------------------------------------------------------- loading
+
+
 def load_run(path: Path) -> tuple[dict, pd.DataFrame, list[dict]]:
     header, queries, events = None, [], []
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -39,96 +46,13 @@ def load_run(path: Path) -> tuple[dict, pd.DataFrame, list[dict]]:
             header = rec
         elif rec["type"] == "query":
             queries.append(rec)
-        elif rec["type"] == "event":
+        elif rec["type"] in ("event", "heal"):
             events.append(rec)
     df = pd.DataFrame(queries)
     df["kill_set"] = df["kill_set"].apply(tuple)
+    if "hedged" not in df:
+        df["hedged"] = 0
     return header, df, events
-
-
-def per_query_metrics(df: pd.DataFrame, truth: np.ndarray, chunk_doc: np.ndarray, gold: np.ndarray, k: int):
-    rec, hit = [], []
-    for q, ids in zip(df["q"], df["ids"]):
-        ids = np.asarray(ids, dtype=np.int64)
-        rec.append(np.isin(truth[q, :k], ids).mean())
-        hit.append(bool(len(ids)) and bool((chunk_doc[ids] == gold[q]).any()))
-    df = df.copy()
-    df["recall"], df["gold_hit"] = rec, hit
-    return df
-
-
-def group_stats(g: pd.DataFrame, topics: np.ndarray) -> dict:
-    t = topics[g["q"].to_numpy()]
-    per_topic = g.assign(topic=t)[~np.isin(t, list(BACKGROUND))].groupby("topic")["recall"].mean()
-    return {
-        "recall": g["recall"].mean(), "topic_p10": float(np.percentile(per_topic, 10)),
-        "topic_worst": float(per_topic.min()), "gold_hit": g["gold_hit"].mean(),
-        "p50_ms": float(g["latency_ms"].median()), "p99_ms": float(g["latency_ms"].quantile(0.99)),
-        "shards": float((g["shards_full"] + g["shards_degraded"]).mean()),
-        "degraded": float(g["shards_degraded"].mean()), "lost": float(g["shards_lost"].mean()),
-        "nodes": float(g["nodes_contacted"].mean()), "retried": float(g["retried"].mean()), "n": len(g),
-    }
-
-
-def sim_key(layout: dict) -> str | None:
-    """Name of the matching layout in sim Q3's build_layouts, from a manifest's `layout` block."""
-    if layout["placement"] == "hash":
-        return "hash"
-    prefix = "hyb_" if layout["backup"] == "striped" else "sem_"
-    key = prefix + layout["allocator"]
-    return key if key in {"sem_uniform", "sem_popularity", "sem_irreplaceability", "sem_smart",
-                          "hyb_uniform", "hyb_smart"} else None
-
-
-def simulate_same_sets(cfg: dict, data: Path, sc: dict, sets_by_layout: dict) -> dict:
-    """Re-run sim Q3's model (exact search inside shards) on EXACTLY the failure sets this run used, so real
-    and simulated results compare one to one (also when only a sample of sets was run)."""
-    from prep.sharding import load_or_build
-    from sim import common
-    from sim.q2_value import shard_values
-    from sim.q3_failures import alive, build_layouts, topic_recall
-
-    corpus = common.load(data)
-    t = corpus.test
-    weights = np.full(len(t.truth), 1.0 / len(t.truth))  # scenario traffic: every test question once
-    N, cache, out = sc["nodes"], {}, {}
-    for layout, sets in sets_by_layout.items():
-        man = json.loads((data / "configs" / f"{layout}_N{N}" / "manifest.json").read_text(encoding="utf-8"))
-        L, key = man["layout"], sim_key(man["layout"])
-        if key is None:
-            continue
-        ck = (L["shards"], L["budget_vectors"], L.get("zipf", 0.0), L.get("p", 0.1), L.get("beta", 0.0))
-        if ck not in cache:
-            sem = load_or_build(data, corpus.vectors, "semantic", L["shards"], cfg)
-            hsh = load_or_build(data, corpus.vectors, "hash", L["shards"], cfg)
-            order, truth_sh = sem.route_order(corpus.warmup.vectors), sem.assign[corpus.warmup.truth]
-            m = L.get("measure_m") or common.smallest_m(order, truth_sh, cfg["sim"]["recall_target"])
-            w, u, _, _ = shard_values(order, truth_sh, m, common.zipf_weights(corpus.warmup.topic, ck[2],
-                                                                                cfg["seed"], corpus.topics))
-            cache[ck] = build_layouts(corpus, sem, hsh, m, w, u, sem.sizes, hsh.sizes, N, ck[1],
-                                      {"p": ck[3], "beta": ck[4]}, cfg["seed"])
-        lay = cache[ck][key]
-        same = [list(ns) for ns in lay["placement"].nodes] == [s["copies"] for s in man["shards"]]
-
-        def recall_for(dead):
-            sh = lay["shards"]
-            av, chunk_alive, degraded = alive(lay, dead, N)
-            mask = common.contacted(lay["order"], lay["m"] or sh.S, av)
-            if degraded is not None and degraded.any():
-                mask = common.contacted(lay["order"], lay["m"] + (mask & degraded[None, :]).sum(axis=1), av)
-            return common.recall(mask, sh.assign[t.truth], None if chunk_alive is None else chunk_alive[t.truth])
-
-        healthy = recall_for(()).mean()
-        loss, p10, worst = [], [], []
-        for ks in sets:
-            r = recall_for(ks)
-            wst, p = topic_recall(r, weights, t.topic)
-            loss.append(healthy - r.mean())
-            p10.append(p)
-            worst.append(wst)
-        out[layout] = {"loss": float(np.mean(loss)), "topic_p10": float(np.mean(p10)),
-                       "topic_worst": float(np.mean(worst)), "placement_matches": same, "n_sets": len(sets)}
-    return out
 
 
 def load_runs(run_files: list[Path]) -> tuple[dict, pd.DataFrame, list[dict]]:
@@ -149,65 +73,273 @@ def load_runs(run_files: list[Path]) -> tuple[dict, pd.DataFrame, list[dict]]:
     return header, pd.concat(frames, ignore_index=True), events
 
 
+# --------------------------------------------------------------------------------------------- metrics
+
+
+def per_query_metrics(df: pd.DataFrame, truth: np.ndarray, chunk_doc: np.ndarray, gold: np.ndarray, k: int):
+    rec, hit = [], []
+    for q, ids in zip(df["q"], df["ids"]):
+        ids = np.asarray(ids, dtype=np.int64)
+        rec.append(np.isin(truth[q, :k], ids).mean())
+        hit.append(bool(len(ids)) and bool((chunk_doc[ids] == gold[q]).any()))
+    df = df.copy()
+    df["recall"], df["gold_hit"] = rec, hit
+    return df
+
+
+def group_stats(g: pd.DataFrame, topics: np.ndarray) -> dict:
+    if g.empty:
+        return {}
+    t = topics[g["q"].to_numpy()]
+    per_topic = g.assign(topic=t)[~np.isin(t, list(BACKGROUND))].groupby("topic")["recall"].mean()
+    span = g["t"].max() - g["t"].min() if len(g) > 1 else 0.0
+    return {
+        "recall": g["recall"].mean(), "topic_p10": float(np.percentile(per_topic, 10)),
+        "topic_worst": float(per_topic.min()), "gold_hit": g["gold_hit"].mean(),
+        "p50_ms": float(g["latency_ms"].median()), "p99_ms": float(g["latency_ms"].quantile(0.99)),
+        "shards": float((g["shards_full"] + g["shards_degraded"]).mean()),
+        "degraded": float(g["shards_degraded"].mean()), "lost": float(g["shards_lost"].mean()),
+        "nodes": float(g["nodes_contacted"].mean()), "retried": float(g["retried"].mean()),
+        "hedged": float(g["hedged"].mean()), "qps": len(g) / span if span > 0 else float("nan"), "n": len(g),
+    }
+
+
+def mean_dicts(ds: list[dict]) -> dict:
+    """Average dicts key by key, ignoring NaN (e.g. topic metrics of windows that cover too few questions)."""
+    ds = [d for d in ds if d]
+    if not ds:
+        return {}
+    out = {}
+    for key in ds[0]:
+        vals = np.array([d[key] for d in ds], dtype=float)
+        out[key] = float(np.nanmean(vals)) if np.isfinite(vals).any() else float("nan")
+    return out
+
+
+# --------------------------------------------------------------------------------------------- simulation
+
+
+def sim_layout(man: dict, data: Path, cfg: dict, corpus) -> dict:
+    """The simulation's view of an EXPORTED layout: same shards, copies and backup pieces as the manifest."""
+    from prep.placement import Placement, stripe_backups
+    from prep.sharding import load_or_build
+
+    L, N = man["layout"], man["nodes_count"]
+    sh = load_or_build(data, corpus.vectors, L["placement"], L["shards"], cfg)
+    copies = [list(s["copies"]) for s in man["shards"]]
+    pl = Placement(nodes=copies, node_storage=np.zeros(N, int), node_load=np.zeros(N), relaxed=0)
+    stripe, matches = None, True
+    if L["backup"] == "striped":
+        backed = np.array([bool(s["pieces"]) for s in man["shards"]])
+        stripe = stripe_backups(sh.assign, np.array([c[0] for c in copies]), backed, N)
+        for s in man["shards"]:  # sanity: recomputed pieces sit on the nodes the manifest says
+            ids = np.flatnonzero(sh.assign == s["id"])
+            want = sorted(p["node"] for p in s["pieces"])
+            matches &= (sorted(set(stripe[ids].tolist()) - {-1}) == want) if len(ids) else True
+    m = None if man["routing"] == "all" else man["fanout_m"]
+    return {"shards": sh, "placement": pl, "stripe": stripe, "m": m,
+            "order": sh.route_order(corpus.test.vectors), "matches": bool(matches)}
+
+
+def simulate_same_sets(cfg: dict, data: Path, sc: dict, df: pd.DataFrame) -> dict:
+    """Re-run sim Q3's model (exact search inside shards) on EXACTLY the failure sets and traffic this run
+    used, so real and simulated results compare one to one (also when only a sample of sets was run)."""
+    from sim import common
+    from sim.q3_failures import alive, topic_recall
+
+    corpus = common.load(data)
+    t = corpus.test
+    N, out = sc["nodes"], {}
+    for layout, g in df.groupby("layout"):
+        sets = sorted(set(g.loc[g["phase"] == "failed", "kill_set"]))
+        if not sets:
+            continue
+        man = json.loads((data / "configs" / f"{layout}_N{N}" / "manifest.json").read_text(encoding="utf-8"))
+        lay = sim_layout(man, data, cfg, corpus)
+        counts = np.bincount(g.loc[g["phase"] == "healthy", "q"].to_numpy(), minlength=len(t.truth))
+        weights = counts / counts.sum()
+
+        def recall_for(dead):
+            sh = lay["shards"]
+            av, chunk_alive, degraded = alive(lay, dead, N)
+            mask = common.contacted(lay["order"], lay["m"] or sh.S, av)
+            if degraded is not None and degraded.any():
+                mask = common.contacted(lay["order"], lay["m"] + (mask & degraded[None, :]).sum(axis=1), av)
+            return common.recall(mask, sh.assign[t.truth], None if chunk_alive is None else chunk_alive[t.truth])
+
+        asked = weights > 0  # topics are measured only over questions that were actually asked
+        healthy = np.average(recall_for(()), weights=weights)
+        loss, p10, worst = [], [], []
+        for ks in sets:
+            r = recall_for(ks)
+            wst, p = topic_recall(r[asked], weights[asked], t.topic[asked])
+            loss.append(healthy - np.average(r, weights=weights))
+            p10.append(p)
+            worst.append(wst)
+        out[layout] = {"loss": float(np.mean(loss)), "topic_p10": float(np.mean(p10)),
+                       "topic_worst": float(np.mean(worst)), "layout_matches": lay["matches"], "n_sets": len(sets)}
+    return out
+
+
+# --------------------------------------------------------------------------------------------- reports
+
+
 def report(run_files, config: str = "sim/config.yaml", subsample: int | None = None) -> dict:
     run_files = [Path(f) for f in (run_files if isinstance(run_files, (list, tuple)) else [run_files])]
-    run_file = run_files[-1]
     header, df, events = load_runs(run_files)
     sc = header["scenario"]
     cfg = load_config(config, subsample)
     data = data_dir(cfg)
-    k = sc["k"]
     truth = np.load(data / "ground_truth.npy")
     chunk_doc = pd.read_parquet(data / "chunks.parquet", columns=["doc_id"])["doc_id"].to_numpy()
     test = pd.read_parquet(data / "test.parquet", columns=["gold_doc", "topic"])
-    df = per_query_metrics(df, truth, chunk_doc, test["gold_doc"].to_numpy(), k)
+    df = per_query_metrics(df, truth, chunk_doc, test["gold_doc"].to_numpy(), sc["k"])
     topics = test["topic"].to_numpy()
 
+    if sc["failures"].get("mode") == "sequential":
+        out = report_sequential(sc, df, events, topics)
+    else:
+        out = report_kills(sc, df, events, topics, cfg, data)
+    (run_files[-1].parent / "summary.json").write_text(json.dumps(out, indent=2, default=float), encoding="utf-8")
+    return out
+
+
+def report_kills(sc, df, events, topics, cfg, data) -> dict:
     summary = {}
     for layout, g in df.groupby("layout", sort=False):
         healthy = group_stats(g[g["phase"] == "healthy"], topics)
         sets = [group_stats(gs, topics) for _, gs in g[g["phase"] == "failed"].groupby("kill_set")]
-        failed = {key: float(np.mean([s[key] for s in sets])) for key in sets[0]} if sets else {}
+        failed = mean_dicts(sets)
         if sets:
             failed["recall_min_set"] = float(min(s["recall"] for s in sets))
             failed["n_sets"] = len(sets)
-        det = [e["detect_s"] for e in events if e["layout"] == layout and e["event"] == "killed"]
+        det = [e["detect_s"] for e in events if e["layout"] == layout and e.get("event") == "killed" and "detect_s" in e]
         summary[layout] = {"healthy": healthy, "failed": failed, "detect_s_mean": float(np.mean(det)) if det else None}
+    sim = simulate_same_sets(cfg, data, sc, df) if (df["phase"] == "failed").any() else {}
 
-    sets_by_layout = {L: sorted(set(g.loc[g["phase"] == "failed", "kill_set"])) for L, g in df.groupby("layout")}
-    sim = simulate_same_sets(cfg, data, sc, sets_by_layout) if any(sets_by_layout.values()) else {}
-    _print(summary, sim, sc)
-    (run_file.parent / "summary.json").write_text(json.dumps({"scenario": sc["name"], "summary": summary,
-                                                             "simulated_same_sets": sim},
-                                                            indent=2, default=float), encoding="utf-8")
-    return summary
-
-
-def _print(summary: dict, sim: dict, sc: dict) -> None:
     kd, N = sc["failures"]["kill"], sc["nodes"]
-    print(f"\n{sc['name']}: {N} nodes, {kd} killed at once (mean over every set of dead nodes)")
-    print(f"{'layout':<9} {'phase':<8} {'recall':>7} {'loss':>6} {'topic10':>8} {'worst':>6} {'gold':>6} "
-          f"{'p50ms':>6} {'p99ms':>6} {'shards':>6} {'degr':>5} {'lost':>5} {'nodes':>5} {'retry':>5}")
+    print(f"\n{sc['name']}: {N} nodes, {kd} killed at once (mean over every set of dead nodes); "
+          f"runtime hedge={sc['runtime'].get('hedge')}")
+    _table_header()
     for L, s in summary.items():
-        h, f = s["healthy"], s["failed"]
-        for phase, x in (("healthy", h), ("failed", f)):
-            if not x:
-                continue
-            loss = h["recall"] - x["recall"] if phase == "failed" else 0.0
-            print(f"{L:<9} {phase:<8} {x['recall']:>7.4f} {loss:>6.3f} {x['topic_p10']:>8.3f} {x['topic_worst']:>6.3f} "
-                  f"{x['gold_hit']:>6.3f} {x['p50_ms']:>6.1f} {x['p99_ms']:>6.1f} {x['shards']:>6.1f} "
-                  f"{x['degraded']:>5.2f} {x['lost']:>5.2f} {x['nodes']:>5.1f} {x['retried']:>5.2f}")
+        for phase in ("healthy", "failed"):
+            x = s[phase]
+            if x:
+                loss = s["healthy"]["recall"] - x["recall"] if phase == "failed" else 0.0
+                _table_row(L, phase, x, loss)
         if s["detect_s_mean"] is not None:
-            print(f"{'':<9} failure detected after {s['detect_s_mean']:.2f}s on average")
+            print(f"{'':<16} failure detected after {s['detect_s_mean']:.2f}s on average")
     if sim:
-        print(f"\nReal vs simulated (sim Q3 model, exact search) on the SAME failure sets:")
-        print(f"{'layout':<9} {'loss real/sim':>15} {'topic10 real/sim':>18} {'worst real/sim':>16}  sets")
+        print("\nReal vs simulated (sim Q3 model, exact search) on the SAME failure sets and traffic:")
+        print(f"{'layout':<16} {'loss real/sim':>15} {'topic10 real/sim':>18} {'worst real/sim':>16}  sets")
         for L, r in sim.items():
             f = summary[L]["failed"]
-            real_loss = summary[L]["healthy"]["recall"] - f["recall"]
-            flag = "" if r["placement_matches"] else "  (WARNING: simulated placement differs from the export)"
-            print(f"{L:<9} {real_loss:>7.3f}/{r['loss']:<7.3f} {f['topic_p10']:>9.3f}/{r['topic_p10']:<8.3f} "
-                  f"{f['topic_worst']:>8.3f}/{r['topic_worst']:<7.3f} {r['n_sets']:>4}{flag}")
+            flag = "" if r["layout_matches"] else "  (WARNING: recomputed backup pieces differ from the manifest)"
+            print(f"{L:<16} {summary[L]['healthy']['recall'] - f['recall']:>7.3f}/{r['loss']:<7.3f} "
+                  f"{f['topic_p10']:>9.3f}/{r['topic_p10']:<8.3f} {f['topic_worst']:>8.3f}/{r['topic_worst']:<7.3f} "
+                  f"{r['n_sets']:>4}{flag}")
+    return {"scenario": sc["name"], "summary": summary, "simulated_same_sets": sim}
+
+
+MIN_COVERAGE = 0.9  # topic metrics need a window that asked (almost) every test question
+
+
+def report_sequential(sc, df, events, topics) -> dict:
+    """Windows per sequence: healthy | after 1st failure, before healing done | after healing done |
+    after 2nd failure (first 2 s skipped as the detection transient). Averaged over sequences.
+
+    Continuous traffic means a short window asks only some of the questions, so (1) loss is measured per
+    question against that question's own healthy recall, and (2) topic metrics are shown only for windows
+    covering at least MIN_COVERAGE of the test questions (otherwise different windows compare different
+    topics)."""
+    summary = {}
+    n_test = len(topics)
+    for layout, g in df.groupby("layout", sort=False):
+        windows: dict[str, list[dict]] = {}
+        heal_rows = []
+        base = g[g["phase"] == "healthy"].groupby("q")["recall"].mean()
+        base_mean = float(base.mean()) if len(base) else float("nan")
+
+        def window_stats(rows):
+            st = group_stats(rows, topics)
+            if not st:
+                return st
+            st["loss"] = float((rows["q"].map(base).fillna(base_mean) - rows["recall"]).mean())
+            st["coverage"] = rows["q"].nunique() / n_test
+            if st["coverage"] < MIN_COVERAGE:
+                st["topic_p10"] = st["topic_worst"] = float("nan")
+            return st
+
+        for seq, gs in g.groupby("seq"):
+            ev = [e for e in events if e["layout"] == layout and e.get("seq") == seq]
+            kills = sorted((e for e in ev if e.get("event") == "killed"), key=lambda e: e["order"])
+            done = [e for e in ev if e["type"] == "heal" and e["event"] == "heal_done"]
+            starts = [e for e in ev if e["type"] == "heal" and e["event"] == "heal_start"]
+            rebuilt = [e for e in ev if e["type"] == "heal" and e["event"] == "shard_rebuilt"]
+            t1 = kills[0]["t"] if kills else None
+            heal_done_t = min((e["t"] for e in done), default=None)
+
+            def add(name, rows):
+                windows.setdefault(name, []).append(window_stats(rows))
+
+            add("healthy", gs[gs["phase"] == "healthy"])
+            a1 = gs[gs["phase"] == "after_kill1"]
+            if heal_done_t is not None:
+                add("1 dead, healing", a1[a1["t"] < heal_done_t])
+                add("1 dead, healed", a1[a1["t"] >= heal_done_t + 1.0])
+            else:
+                add("1 dead (no healing)", a1[a1["t"] >= t1 + 2.0] if t1 else a1)
+            if len(kills) > 1:
+                a2 = gs[gs["phase"] == "after_kill2"]
+                add("2 dead", a2[a2["t"] >= kills[1]["t"] + 2.0])
+            if done:
+                d = done[0]
+                heal_rows.append({
+                    "start_after_kill_s": (starts[0]["t"] - t1) if starts and t1 else float("nan"),
+                    "copies_s": d.get("copies_s", float("nan")), "heal_s": d["seconds"], "rebuilt": d["rebuilt"], "incomplete": d["incomplete"], "lost": d["lost"],
+                    "pieces_restored": d["pieces_restored"], "mb": d["mb"],
+                    "max_shard_s": max((e["total_s"] for e in rebuilt), default=0.0),
+                    "sources_per_shard": float(np.mean([e["sources"] for e in rebuilt])) if rebuilt else 0.0,
+                })
+        summary[layout] = {"windows": {w: mean_dicts(v) for w, v in windows.items()},
+                           "healing": mean_dicts(heal_rows) if heal_rows else None}
+
+    print(f"\n{sc['name']}: {sc['nodes']} nodes, sequential failures {sc['failures']['sequences']}, "
+          f"self_healing={sc['runtime'].get('self_healing')} (mean over sequences)")
+    _table_header()
+    for L, s in summary.items():
+        for w, x in s["windows"].items():
+            if x:
+                _table_row(L, w, x, x["loss"] if w != "healthy" else 0.0)
+    print(f"(loss: per question vs its own healthy recall; topic columns blank for windows covering "
+          f"< {MIN_COVERAGE:.0%} of the test questions)")
+    healed = {L: s["healing"] for L, s in summary.items() if s["healing"]}
+    if healed:
+        print(f"\n{'layout':<16} {'starts':>7} {'copies s':>9} {'heal s':>7} {'rebuilt':>8} {'partial':>8} "
+              f"{'lost':>5} {'pieces':>7} {'MB':>7} {'max shard s':>12} {'sources':>8}")
+        for L, h in healed.items():
+            print(f"{L:<16} {h['start_after_kill_s']:>6.1f}s {h['copies_s']:>9.2f} {h['heal_s']:>7.2f} "
+                  f"{h['rebuilt']:>8.1f} {h['incomplete']:>8.1f} {h['lost']:>5.1f} {h['pieces_restored']:>7.1f} "
+                  f"{h['mb']:>7.1f} {h['max_shard_s']:>12.2f} {h['sources_per_shard']:>8.1f}")
+        print("(starts = healing start after the 1st kill; copies s = every lost full copy back, i.e. service "
+              "restored; heal s = backups restored too; sources = nodes each lost shard was rebuilt from)")
+    return {"scenario": sc["name"], "summary": summary}
+
+
+def _table_header() -> None:
+    print(f"{'layout':<16} {'phase':<20} {'recall':>7} {'loss':>6} {'topic10':>8} {'worst':>6} {'gold':>6} "
+          f"{'p50ms':>6} {'p99ms':>6} {'qps':>6} {'shards':>6} {'degr':>5} {'lost':>5} {'nodes':>5} {'hedge':>5}")
+
+
+def _fmt(v: float, spec: str, width: int) -> str:
+    return f"{v:>{width}{spec}}" if np.isfinite(v) else f"{'-':>{width}}"
+
+
+def _table_row(L: str, phase: str, x: dict, loss: float) -> None:
+    print(f"{L:<16} {phase:<20} {x['recall']:>7.4f} {loss:>6.3f} {_fmt(x['topic_p10'], '.3f', 8)} "
+          f"{_fmt(x['topic_worst'], '.3f', 6)} "
+          f"{x['gold_hit']:>6.3f} {x['p50_ms']:>6.1f} {x['p99_ms']:>6.1f} {_fmt(x['qps'], '.0f', 6)} {x['shards']:>6.1f} "
+          f"{x['degraded']:>5.2f} {x['lost']:>5.2f} {x['nodes']:>5.1f} {x['hedged']:>5.2f}")
 
 
 if __name__ == "__main__":

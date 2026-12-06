@@ -66,9 +66,11 @@ def allocate(lay: dict, sh: Shards, corpus, cfg: dict) -> dict:
     w, u, _, _ = shard_values(order, truth_sh, m, weights)
     # Striped backups allow r up to N+1 (N-1 pieces never sit on the home; full copies r-1 <= N).
     r_max = N if L["backup"] == "replica" else N + 1
+    # r_min = 2 with a striped backup gives every shard a backup first; budget above that buys extra full
+    # replicas of the shards with the best gain per vector (beta > 0 favours hot shards: load relief).
     out.update(m=m, w=w, u=u, r=allocator.allocate(
         sizes, B, mode=L["allocator"], w=w, u=u, p=L.get("p", 0.1), beta=L.get("beta", 0.0),
-        r_max=r_max, seed=seed))
+        r_min=L.get("r_min", 1), r_max=r_max, seed=seed))
     return out
 
 

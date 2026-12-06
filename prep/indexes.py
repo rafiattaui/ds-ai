@@ -52,6 +52,15 @@ def search(index: faiss.Index, queries: np.ndarray, k: int) -> tuple[np.ndarray,
     return index.search(np.ascontiguousarray(queries, dtype=np.float32), k)
 
 
+def export_vectors(index: faiss.Index) -> tuple[np.ndarray, np.ndarray]:
+    """(chunk ids, vectors) stored in an IDMap-wrapped HNSW index, so another node can rebuild it."""
+    ids = faiss.vector_to_array(index.id_map).astype(np.int64)
+    inner = faiss.downcast_index(index.index)
+    if inner.ntotal == 0:
+        return ids, np.zeros((0, inner.d), np.float32)
+    return ids, inner.reconstruct_n(0, inner.ntotal)
+
+
 def merge_topk(scores: list[np.ndarray], ids: list[np.ndarray], k: int) -> tuple[np.ndarray, np.ndarray]:
     """Merge per-shard results for ONE query into a global top-k (duplicates from replicas removed)."""
     s = np.concatenate(scores)

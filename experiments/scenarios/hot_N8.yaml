@@ -1,0 +1,37 @@
+# Scenario 3: do hot-shard replicas fix the hybrid's healthy tail latency, at equal storage?
+# kill4_N8 showed hybrid p99 49 ms vs semantic 31 ms when healthy (one serving copy per shard). Here both
+# get 2.25x storage: semantic_225 spends the extra 0.25x on random third copies, hybrid_hot_225 on full
+# replicas of the busiest shards. The 2x layouts are rerun alongside as the reference.
+#
+# Export first (8 nodes):
+#   for L in semantic hybrid semantic_225 hybrid_hot_225; do
+#     uv run python -m prep.export --config sim/config.yaml --layout experiments/layouts/$L.yaml --nodes 8 --verify
+#   done
+# Run, then the hedging ablation on the same layouts:
+#   uv run python experiments/run_scenario.py experiments/scenarios/hot_N8.yaml
+#   uv run python experiments/run_scenario.py experiments/scenarios/hot_N8.yaml --runtime hedge=true
+name: hot_N8
+layouts: [semantic, hybrid, semantic_225, hybrid_hot_225]
+nodes: 8
+k: 10
+concurrency: 8                     # same load as kill4_N8, so the 2x numbers are comparable
+healthy_passes: 3                  # 3,000 healthy queries per layout: stable p99
+traffic:
+  zipf: 0.0                        # uniform traffic, where the p99 gap was measured
+failures:
+  kill: 4
+  sets: {sample: 20, seed: 0}      # 20 of the 70 sets: resilience is checked, latency is the focus
+  settle_s: 2.0
+runtime:
+  p2c: true
+  retry: true
+  hedge: false                     # off here so the replicas' effect is isolated; rerun with --runtime hedge=true
+  fallback: true
+  degraded_path: true
+  self_healing: false
+  heartbeat_s: 0.5
+  misses: 3
+  request_timeout_s: 2.0
+cluster:
+  backend: docker
+  cores_per_node: 1

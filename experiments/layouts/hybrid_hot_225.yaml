@@ -1,0 +1,21 @@
+# (c) at 2.25x with hot replicas: every shard gets its striped backup (r_min: 2 = 2x), and the extra 0.25x
+# buys full replicas of the busiest shards per stored vector (popularity + beta > 0). Aims to fix the
+# hybrid's healthy p99 (one serving copy per shard) without giving up its topic-level resilience.
+# Export: uv run python -m prep.export --config sim/config.yaml --layout experiments/layouts/hybrid_hot_225.yaml --nodes 8 --verify
+nodes: 8
+layout:
+  placement: semantic
+  backup: striped
+  allocator: popularity     # value = w (query share); with beta the extra copies go to hot shards
+  shards: 32
+  budget_vectors: 2.25
+  r_min: 2                  # backup for every shard first
+  beta: 1.0                 # load term dominates the gain: hot, small shards get the extra replicas
+  p: 0.1
+  zipf: 0.0                 # popularity measured on uniform warm-up traffic (same as the scenario traffic)
+  measure_m: null
+hnsw:
+  M: 16
+  ef_construction: 200
+  ef_search: 64
+  threads: null

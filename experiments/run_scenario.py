@@ -2,15 +2,21 @@
 
     uv run python experiments/run_scenario.py experiments/scenarios/kill2_N4.yaml
     uv run python experiments/run_scenario.py experiments/scenarios/kill2_N4.yaml --subsample 2000 --backend process
-Options: --config sim/config.yaml  --layouts hybrid,semantic  --backend docker|process  --no-report
+Options: --config sim/config.yaml  --layouts hybrid,semantic  --backend docker|process  --sample-sets N
+         --runtime hedge=true --runtime self_healing=false   (override runtime flags; recorded in the log)
+         --no-report
 
-For each layout in the scenario:
-  1. start the cluster (Docker containers, or local processes with --backend process)
-  2. start the router in this process (pinned to the free fast cores on Linux)
-  3. HEALTHY: answer every test question
-  4. for each set of nodes to kill: kill them, wait until the router has detected it, answer every test
-     question again (FAILED), then revive them and wait until they are back
-  5. stop the cluster
+Traffic (scenario `traffic:` block): by default every test question once per pass, in order. With
+`zipf: a > 0`, `queries: n` questions are drawn with Zipf-skewed topic popularity (seeded), the same sequence
+in every pass, so a few topics are hot.
+
+Failure modes (scenario `failures:` block)
+  kill sets (default)   HEALTHY pass(es), then for each set of nodes: kill them together, wait until the
+                        router has detected it, run a FAILED pass, revive them, wait until they are back.
+  mode: sequential      continuous traffic; per sequence (fresh cluster each): healthy for `healthy_s`, kill
+                        the first node, `gap_s` later the second, ... then observe for `observe_s`. With
+                        runtime `self_healing: true` the controller rebuilds lost data meanwhile, so the
+                        effect of healing on the NEXT failure is measured (run once with and once without).
 Every query is one JSON line in results/scenarios/<name>/<data>/<timestamp>/run.jsonl (first line = header
 with the full scenario, data config and git commit). Metrics are computed afterwards by
 analysis/scenario_report.py, never here.
@@ -40,6 +46,7 @@ sys.path.insert(0, str(ROOT / "experiments"))
 
 import cluster as docker_cluster  # noqa: E402  (experiments/cluster.py)
 from prep.config import data_dir, load_config, run_header  # noqa: E402
+from controller.healer import HealConfig, Healer  # noqa: E402
 from router.core import NOT_IMPLEMENTED, Router, Runtime  # noqa: E402
 
 
@@ -56,6 +63,7 @@ class DockerCluster:
     def up(self) -> list[str]:
         args = ["up", str(self.dir), "--cores-per-node", str(self.cores)] + ([] if self.build else ["--no-build"])
         docker_cluster.main(args)
+        self.build = False  # build the image once per run
         eps = json.loads(docker_cluster.paths(self.dir.resolve())[1].read_text(encoding="utf-8"))
         self.free_cores = eps["free_cores"]
         return eps["host"]
@@ -107,23 +115,60 @@ class ProcessCluster:
 # --------------------------------------------------------------------------------------------- traffic
 
 
-async def run_pass(router: Router, vectors: np.ndarray, qids: np.ndarray, k: int, concurrency: int, tag: dict,
-                   log) -> float:
-    """Answer every query once with `concurrency` in flight; log one line per query. Returns seconds."""
-    sem = asyncio.Semaphore(concurrency)
-    records: list[dict | None] = [None] * len(vectors)
+def traffic_indices(sc: dict, data: Path, n_test: int) -> np.ndarray:
+    """Which test questions are asked, in order. Uniform: each once. Zipf: a seeded, skewed sample."""
+    import pandas as pd
 
-    async def one(i: int):
+    from sim.common import zipf_weights
+
+    t = sc.get("traffic") or {}
+    a, n, seed = float(t.get("zipf", 0.0)), t.get("queries"), int(t.get("seed", 0))
+    if a == 0 and not n:
+        return np.arange(n_test)
+    topics = pd.read_parquet(data / "test.parquet", columns=["topic"])["topic"].to_numpy()
+    universe = pd.read_parquet(data / "chunks.parquet", columns=["topic"])["topic"].unique()
+    w = zipf_weights(topics, a, seed, universe)
+    return np.random.default_rng(seed).choice(n_test, size=int(n or n_test), replace=True, p=w)
+
+
+async def run_pass(router: Router, vectors: np.ndarray, qids: np.ndarray, traffic: np.ndarray, k: int,
+                   concurrency: int, tag: dict, log) -> float:
+    """Ask every question in `traffic` once with `concurrency` in flight; one log line each. Returns seconds."""
+    sem = asyncio.Semaphore(concurrency)
+    records: list[dict | None] = [None] * len(traffic)
+
+    async def one(pos: int):
+        q = int(traffic[pos])
         async with sem:
             t = time.time()
-            r = await router.query(vectors[i], k)
-            records[i] = {"type": "query", **tag, "q": i, "qid": int(qids[i]), "t": t, **r}
+            r = await router.query(vectors[q], k)
+            records[pos] = {"type": "query", **tag, "q": q, "qid": int(qids[q]), "t": t, **r}
 
     t0 = time.perf_counter()
-    await asyncio.gather(*(one(i) for i in range(len(vectors))))
+    await asyncio.gather(*(one(p) for p in range(len(traffic))))
     for rec in records:
         log(rec)
     return time.perf_counter() - t0
+
+
+async def run_continuous(router: Router, vectors, qids, traffic, k: int, concurrency: int, until: float,
+                         tag: dict, log) -> int:
+    """Keep `concurrency` queries in flight, cycling through `traffic`, until wall-clock time `until`.
+    The tag dict is read at each query, so a caller can change the phase while traffic runs."""
+    counter = itertools.count()
+    done = 0
+
+    async def worker():
+        nonlocal done
+        while time.time() < until:
+            q = int(traffic[next(counter) % len(traffic)])
+            t = time.time()
+            r = await router.query(vectors[q], k)
+            log({"type": "query", **tag, "q": q, "qid": int(qids[q]), "t": t, **r})
+            done += 1
+
+    await asyncio.gather(*(worker() for _ in range(concurrency)))
+    return done
 
 
 def kill_sets(n_nodes: int, failures: dict) -> list[tuple[int, ...]]:
@@ -148,26 +193,42 @@ async def wait_for(cond, timeout: float, step: float = 0.05) -> float:
     return time.monotonic() - t0
 
 
-async def run_layout(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors, qids, cluster, log) -> None:
-    N, k, conc = sc["nodes"], sc["k"], sc["concurrency"]
-    urls = cluster.up()
-    pinned = cluster.free_cores and hasattr(os, "sched_setaffinity")
-    original_cores = os.sched_getaffinity(0) if pinned else None
-    if pinned:
-        os.sched_setaffinity(0, cluster.free_cores[:2])  # router + traffic on the fastest free cores
-    limits = httpx.Limits(max_connections=64, max_keepalive_connections=64)
-    clients = [httpx.AsyncClient(base_url=u, timeout=rt.request_timeout_s, limits=limits) for u in urls]
-    router = Router(layout_dir, urls, rt, clients=clients, seed=0)
-    try:
-        await router.start(wait_s=180)
-        for p in range(sc.get("healthy_passes", 1)):
-            secs = await run_pass(router, vectors, qids, k, conc, {"layout": name, "phase": "healthy",
-                                                                     "pass": p, "kill_set": []}, log)
-            print(f"  [{name}] healthy pass {p}: {len(vectors)} queries in {secs:.1f}s")
+class Session:
+    """A started cluster plus a router pinned to the free fast cores; undone on exit."""
 
-        sets = kill_sets(N, sc["failures"])
+    def __init__(self, cluster, layout_dir: Path, rt: Runtime):
+        self.cluster, self.dir, self.rt = cluster, layout_dir, rt
+
+    async def __aenter__(self) -> Router:
+        urls = self.cluster.up()
+        pinned = self.cluster.free_cores and hasattr(os, "sched_setaffinity")
+        self.original_cores = os.sched_getaffinity(0) if pinned else None
+        if pinned:
+            os.sched_setaffinity(0, self.cluster.free_cores[:2])  # router + traffic on the fastest free cores
+        limits = httpx.Limits(max_connections=64, max_keepalive_connections=64)
+        self.clients = [httpx.AsyncClient(base_url=u, timeout=self.rt.request_timeout_s, limits=limits) for u in urls]
+        self.router = Router(self.dir, urls, self.rt, clients=self.clients, seed=0)
+        await self.router.start(wait_s=180)
+        return self.router
+
+    async def __aexit__(self, *exc):
+        await self.router.close()
+        await asyncio.gather(*(c.aclose() for c in self.clients))
+        self.cluster.down()
+        if self.original_cores:
+            os.sched_setaffinity(0, self.original_cores)  # the next layout's router gets its own free cores
+
+
+async def run_layout_kills(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors, qids, traffic, cluster,
+                           log) -> None:
+    N, k, conc = sc["nodes"], sc["k"], sc["concurrency"]
+    async with Session(cluster, layout_dir, rt) as router:
+        for p in range(sc.get("healthy_passes", 1)):
+            secs = await run_pass(router, vectors, qids, traffic, k, conc,
+                                  {"layout": name, "phase": "healthy", "pass": p, "kill_set": []}, log)
+            print(f"  [{name}] healthy pass {p}: {len(traffic)} queries in {secs:.1f}s")
         f = sc["failures"]
-        for ks in sets:
+        for ks in kill_sets(N, f):
             t_kill = time.time()
             cluster.kill(ks)
             detect = await wait_for(lambda: all(not router.up[n] for n in ks),
@@ -175,8 +236,8 @@ async def run_layout(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors
             log({"type": "event", "layout": name, "event": "killed", "kill_set": list(ks), "t": t_kill,
                  "detect_s": detect})
             await asyncio.sleep(f.get("settle_s", 0))
-            secs = await run_pass(router, vectors, qids, k, conc, {"layout": name, "phase": "failed", "pass": 0,
-                                                                     "kill_set": list(ks)}, log)
+            secs = await run_pass(router, vectors, qids, traffic, k, conc,
+                                  {"layout": name, "phase": "failed", "pass": 0, "kill_set": list(ks)}, log)
             print(f"  [{name}] killed {list(ks)} (detected in {detect:.2f}s): pass in {secs:.1f}s")
             cluster.revive(ks)
             back = await wait_for(lambda: all(router.up[n] for n in ks) and not (set(ks) & router.suspect),
@@ -184,12 +245,40 @@ async def run_layout(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors
             log({"type": "event", "layout": name, "event": "revived", "kill_set": list(ks), "t": time.time(),
                  "back_s": back})
         log({"type": "router_events", "layout": name, "events": router.events})
-    finally:
-        await router.close()
-        await asyncio.gather(*(c.aclose() for c in clients))
-        cluster.down()
-        if original_cores:
-            os.sched_setaffinity(0, original_cores)  # the next layout's router gets its own free cores
+
+
+async def run_layout_sequential(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors, qids, traffic,
+                                cluster, log) -> None:
+    k, conc, f = sc["k"], sc["concurrency"], sc["failures"]
+    heal_cfg = HealConfig.from_dict(sc.get("healing"))
+    for i, seq in enumerate(f["sequences"]):
+        async with Session(cluster, layout_dir, rt) as router:  # fresh cluster for every sequence
+            healer = heal_task = None
+            if rt.self_healing:
+                healer = Healer(router, heal_cfg,
+                                log=lambda e, i=i: log({"type": "heal", "layout": name, "seq": i, **e}))
+                heal_task = asyncio.create_task(healer.run())
+            tag = {"layout": name, "seq": i, "sequence": list(seq), "phase": "healthy", "kill_set": []}
+            try:
+                await run_continuous(router, vectors, qids, traffic, k, conc, time.time() + f.get("healthy_s", 5),
+                                     tag, log)
+                for j, node in enumerate(seq):
+                    t_kill = time.time()
+                    cluster.kill([node])
+                    log({"type": "event", "layout": name, "seq": i, "event": "killed", "node": int(node),
+                         "order": j, "t": t_kill})
+                    tag.update(phase=f"after_kill{j + 1}", kill_set=[int(x) for x in seq[:j + 1]])
+                    dur = f["gap_s"] if j < len(seq) - 1 else f["observe_s"]
+                    n = await run_continuous(router, vectors, qids, traffic, k, conc, t_kill + dur, tag, log)
+                    print(f"  [{name}] seq {i}: killed node {node} -> {n} queries in {dur:.0f}s")
+            finally:
+                if heal_task:
+                    heal_task.cancel()
+                    try:
+                        await heal_task
+                    except asyncio.CancelledError:
+                        pass
+                log({"type": "router_events", "layout": name, "seq": i, "events": router.events})
 
 
 def main():
@@ -201,12 +290,18 @@ def main():
     ap.add_argument("--backend", choices=["docker", "process"], default=None)
     ap.add_argument("--sample-sets", type=int, default=None,
                     help="run only N seeded-random failure sets (quick check; means then differ from sim's)")
+    ap.add_argument("--runtime", action="append", default=[], metavar="FLAG=VALUE",
+                    help="override a runtime flag, e.g. hedge=true (repeatable; recorded in the run header)")
     ap.add_argument("--no-report", action="store_true")
     a = ap.parse_args()
 
     sc = yaml.safe_load(Path(a.scenario).read_text(encoding="utf-8"))
-    if a.sample_sets:
+    sequential = sc["failures"].get("mode") == "sequential"
+    if a.sample_sets and not sequential:
         sc["failures"]["sets"] = {"sample": a.sample_sets, "seed": 0}  # recorded in the run header
+    for kv in a.runtime:
+        key, _, value = kv.partition("=")
+        sc.setdefault("runtime", {})[key.strip()] = yaml.safe_load(value)
     cfg = load_config(a.config, a.subsample)
     data = data_dir(cfg)
     backend = a.backend or sc["cluster"]["backend"]
@@ -222,12 +317,17 @@ def main():
         raise SystemExit("export these layouts first (prep.export --nodes {}):\n  ".format(sc["nodes"])
                          + "\n  ".join(missing))
 
-    n_sets = len(kill_sets(sc["nodes"], sc["failures"]))
-    print(f"{sc['name']}: {len(layouts)} layouts x (1 healthy + {n_sets} failure sets) passes "
-          f"over the test questions, backend={backend}")
     vectors = np.load(data / "test_vectors.npy")
     import pandas as pd
     qids = pd.read_parquet(data / "test.parquet", columns=["qid"])["qid"].to_numpy()
+    traffic = traffic_indices(sc, data, len(vectors))
+    if sequential:
+        print(f"{sc['name']}: {len(layouts)} layouts x {len(sc['failures']['sequences'])} failure sequences, "
+              f"self_healing={rt.self_healing}, backend={backend}")
+    else:
+        n_sets = len(kill_sets(sc["nodes"], sc["failures"]))
+        print(f"{sc['name']}: {len(layouts)} layouts x ({sc.get('healthy_passes', 1)} healthy + {n_sets} failure sets) "
+              f"passes of {len(traffic)} queries, hedge={rt.hedge}, backend={backend}")
 
     out = ROOT / "results" / "scenarios" / sc["name"] / data.name / datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
@@ -238,11 +338,12 @@ def main():
 
         log({"type": "header", **run_header(cfg, "scenario", scenario=sc, backend=backend, layouts=layouts,
                                             data=str(data.relative_to(ROOT) if data.is_absolute() else data))})
+        run = run_layout_sequential if sequential else run_layout_kills
         for i, L in enumerate(layouts):
             print(f"== {L}: {dirs[L]}")
             cl = (DockerCluster(dirs[L], sc["cluster"]["cores_per_node"], build=(i == 0)) if backend == "docker"
                   else ProcessCluster(dirs[L], sc["nodes"]))
-            asyncio.run(run_layout(L, dirs[L], sc, rt, vectors, qids, cl, log))
+            asyncio.run(run(L, dirs[L], sc, rt, vectors, qids, traffic, cl, log))
             fh.flush()
     print(f"-> {run_file}")
 

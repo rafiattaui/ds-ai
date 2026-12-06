@@ -1,0 +1,20 @@
+# (b) at 2.25x: semantic shards, uniform full replicas; the extra 0.25x gives a random quarter of the shards
+# a third copy. Equal-storage partner of hybrid_hot_225 (never compare layouts at unequal budgets).
+# Export: uv run python -m prep.export --config sim/config.yaml --layout experiments/layouts/semantic_225.yaml --nodes 8 --verify
+nodes: 8
+layout:
+  placement: semantic
+  backup: replica
+  allocator: uniform
+  shards: 32
+  budget_vectors: 2.25
+  r_min: 1
+  beta: 0.0
+  p: 0.1
+  zipf: 0.0
+  measure_m: null
+hnsw:
+  M: 16
+  ef_construction: 200
+  ef_search: 64
+  threads: null

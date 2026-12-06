@@ -35,7 +35,8 @@ storage cost?
 | 9 | Data, embeddings, ground truth, feasibility simulation | Done |
 | 10 | Export layouts, shard node, Docker cluster | Done |
 | 10 | Router (routing, failure detection, backup path), first failure scenario | Done |
-| 11 | Hedging, self-healing, more scenarios (network delay, N=8, skew) | Next |
+| 11 | 8-node scenario, hot-shard replicas, hedging, self-healing, skewed traffic | Done (code) |
+| 11 | Network delay, scaling sweep (2–8 nodes) | Next |
 | 12 | Experiments, LLM accuracy runs, charts | Planned |
 | 13 | Report, paper, presentation | Planned |
 
@@ -101,7 +102,12 @@ PubMedQA ─► 1. build ─► vectors + answer key ─┬─► 2. simulate �
 5. **Router** sits in front of the nodes. For each query it picks the closest shards, sends one request
    per node, and merges the results. It checks every node's health twice a second; when a node dies,
    its shards are answered from the backup pieces on the other nodes (plus one extra nearby shard).
-6. **Scenarios** run real traffic against the cluster while killing nodes, log every query, and a
+6. **Self-healing** (`controller/`): when a node stays dead for a few seconds, its data is rebuilt on
+   the surviving nodes. The hybrid rebuilds each lost shard from its backup pieces on *all* survivors at
+   once; the other layouts copy from the one surviving copy. All data moves over the network.
+7. **Hedging** (optional): if a node is slower than usual, the router asks another copy as well and
+   uses whichever answers first.
+8. **Scenarios** run real traffic against the cluster while killing nodes, log every query, and a
    report turns the log into recall, topic recall, latency and cost numbers.
 
 ---
@@ -167,6 +173,8 @@ see that the real system and the simulation agree.
 |---|---|---|---|---|
 | `kill2_N4.yaml` | 4 (2 cores each) | 2 | all 6 | first check against the simulation |
 | `kill4_N8.yaml` | 8 (1 core each) | 4 | all 70 (~1 h) | half the cluster down; where the hybrid's gain is largest |
+| `hot_N8.yaml` | 8 (1 core each) | 4 | 20 sampled | do extra copies of busy shards fix the hybrid's slow tail? (2× and 2.25× layouts) |
+| `heal_N8.yaml` | 8 (1 core each) | 2, one after another | 3 sequences | does self-healing let the cluster survive a second failure? |
 
 `kill4_N8` needs the 8-node layouts: run step 3 again with `--nodes 8`.
 
@@ -177,6 +185,11 @@ Useful options:
   and the small data.
 
 - `--layouts semantic,hybrid` runs only some layouts (e.g. to redo part of a run).
+- `--runtime hedge=true` or `--runtime self_healing=false` switches a router feature for one run, for
+  comparisons with and without it (the change is recorded in the log).
+
+`hot_N8` also needs the 2.25× layouts: run step 3 with `--nodes 8` for `semantic_225` and `hybrid_hot_225`.
+Run `heal_N8` twice, with and without `--runtime self_healing=false`, to see what healing buys.
 
 Re-print a report any time with `uv run python analysis/scenario_report.py <run.jsonl>`. Give it several
 `run.jsonl` files of the same scenario to report them together (each layout may appear in only one).
@@ -201,10 +214,11 @@ prep/                 offline pipeline
   build.py, export.py   command-line entry points
 sim/                  feasibility simulation (Q1–Q4), config.yaml, run_all.sh
 node/                 shard node service (FastAPI) + Dockerfile
-router/               query router: core.py (routing, health checks, backup path), app.py (service)
+router/               query router: core.py (routing, health checks, backup path, hedging), app.py (service)
+controller/           healer.py: self-healing (rebuild a dead node's data on the survivors)
 experiments/
   layouts/              hash.yaml, semantic.yaml, hybrid.yaml
-  scenarios/            failure scenarios (kill2_N4.yaml)
+  scenarios/            failure scenarios (kill2_N4, kill4_N8, hot_N8, heal_N8)
   cluster.py            start/stop/kill nodes with Docker Compose
   run_scenario.py       run a scenario: traffic + node kills, one log line per query
 analysis/             scenario_report.py: metrics from a scenario log
@@ -212,7 +226,7 @@ tests/                unit tests (uv run pytest)
 data/, results/       generated outputs (not in git)
 ```
 
-Planned: `controller/` (self-healing), `paper/`.
+Planned: `paper/`.
 
 ---
 
@@ -230,6 +244,9 @@ Planned: `controller/` (self-healing), `paper/`.
 | **Topic recall** | Recall averaged within one topic (e.g. "Breast Neoplasms"). The **10th-percentile topic** is our headline: how well the weak topics do. |
 | **Load imbalance** | Busiest node's work ÷ average node's work. 1.00 is perfectly even. |
 | **HNSW** | The fast approximate search index used inside each shard (via FAISS). |
+| **Hot replica** | An extra full copy of a busy shard, so its traffic can be split between two nodes. |
+| **Hedging** | Asking a second copy when the first is slow, and keeping the faster answer. |
+| **Self-healing** | Rebuilding a dead node's data on the surviving nodes, so the next failure finds a full set of copies. |
 
 ## Data
 

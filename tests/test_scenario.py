@@ -34,5 +34,11 @@ def test_scenario_files_are_valid(path):
     for key in ("name", "layouts", "nodes", "k", "concurrency", "failures", "runtime", "cluster"):
         assert key in sc, key
     Runtime.from_dict(sc["runtime"])  # rejects unknown flags
-    assert sc["failures"]["kill"] < sc["nodes"]
+    f = sc["failures"]
+    if f.get("mode") == "sequential":
+        for seq in f["sequences"]:
+            assert len(set(seq)) == len(seq) < sc["nodes"] and all(0 <= n < sc["nodes"] for n in seq)
+        assert f["gap_s"] > sc.get("healing", {}).get("down_for_s", 0), "healing must be able to start in the gap"
+    else:
+        assert f["kill"] < sc["nodes"]
     assert sc["nodes"] * sc["cluster"]["cores_per_node"] <= 10, "nodes must fit on the GB10's 10 fast cores"

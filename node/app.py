@@ -7,6 +7,8 @@ Endpoints
     GET  /health   cheap liveness probe for the router's heartbeat failure detector
     POST /search   search several shards/pieces held here in ONE request, return the merged top-k per query
     POST /load     load an index (from a layout file, or from raw vectors+ids sent by a peer) - self-healing
+    GET  /export   ?shard=&piece=&ids_only=  ids + vectors of one held index, binary .npz (healing source)
+    POST /load_raw ?shard=&piece=  build an index from a binary .npz body (healing target); replaces any old one
     POST /drop     unload an index (rebalancing after healing)
     GET  /stats    requests and vectors searched, per shard and piece (load-imbalance measurements)
 
@@ -29,10 +31,11 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
-from prep import indexes
+from prep import indexes, transfer
 
 # --------------------------------------------------------------------------------------------- API models
 
@@ -160,6 +163,27 @@ class Node:
             self.index[(req.shard, req.piece)] = idx
         return {"node": self.id, "loaded": {"shard": req.shard, "piece": req.piece}, "size": int(idx.ntotal)}
 
+    def export(self, shard: int, piece: bool, ids_only: bool = False) -> bytes:
+        with self.lock:
+            idx = self.index.get((shard, piece))
+        if idx is None:
+            raise HTTPException(404, f"{'piece' if piece else 'shard'} {shard} not held here")
+        ids, vecs = indexes.export_vectors(idx)
+        if ids_only:  # coverage checks during healing need only the ids (8 bytes vs ~1.5 KB per vector)
+            vecs = np.zeros((len(ids), 0), np.float32)
+        with self.lock:
+            self.requests[f"export_{'p' if piece else 's'}{shard}"] += 1
+        return transfer.pack(ids, vecs)
+
+    def load_raw(self, shard: int, piece: bool, body: bytes) -> dict:
+        ids, vecs = transfer.unpack(body)
+        if vecs.ndim != 2 or vecs.shape != (len(ids), self.dim):
+            raise HTTPException(422, f"vectors must be (len(ids), {self.dim})")
+        idx = indexes.build(vecs, ids, self.hnsw["M"], self.hnsw["ef_construction"], self.ef)
+        with self.lock:
+            self.index[(shard, piece)] = idx
+        return {"node": self.id, "loaded": {"shard": shard, "piece": piece}, "size": int(idx.ntotal)}
+
     def drop(self, req: DropRequest) -> dict:
         with self.lock:
             gone = self.index.pop((req.shard, req.piece), None)
@@ -200,6 +224,15 @@ def create_app(layout_dir: str | Path, node_id: int, ef_search: int | None = Non
     @app.post("/load")
     def load(req: LoadRequest) -> dict:
         return node.load(req)
+
+    @app.get("/export")
+    def export(shard: int, piece: bool = False, ids_only: bool = False) -> Response:
+        return Response(content=node.export(shard, piece, ids_only), media_type="application/octet-stream")
+
+    @app.post("/load_raw")
+    async def load_raw(request: Request, shard: int, piece: bool = False) -> dict:
+        body = await request.body()
+        return await run_in_threadpool(node.load_raw, shard, piece, body)  # HNSW build off the event loop
 
     @app.post("/drop")
     def drop(req: DropRequest) -> dict:

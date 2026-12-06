@@ -14,7 +14,7 @@ COPY node/requirements.txt node/requirements.txt
 RUN pip install --no-cache-dir -r node/requirements.txt
 
 # Only what the node needs: the FAISS helpers and the service.
-COPY prep/__init__.py prep/indexes.py prep/
+COPY prep/__init__.py prep/indexes.py prep/transfer.py prep/
 COPY node/ node/
 
 ENV FAISS_THREADS=1 PYTHONUNBUFFERED=1

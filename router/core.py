@@ -9,14 +9,18 @@ For one query vector:
                  shard is searched too (no cascade: at most 2m shards, the rule sim Q3 evaluated)
                - nothing live -> LOST; with `fallback` the next-closest shard takes its slot
   3. SEND    one HTTP request per node, listing every shard/piece wanted there, all nodes in parallel.
-  4. RETRY   if a node fails mid-query (died before the heartbeat noticed), mark it suspect, re-plan
+  4. HEDGE   (optional) if a node request is slower than the recent p95, send the same targets to other
+             live full copies and keep whichever answer arrives first; the loser is cancelled. Only when
+             every target of that request has another full copy (backup pieces are never hedged).
+  5. RETRY   if a node fails mid-query (died before the heartbeat noticed), mark it suspect, re-plan
              without it, and send only what is still missing. One retry round.
-  5. MERGE   global top-k by score, duplicates (from replicas) removed.
+  6. MERGE   global top-k by score, duplicates (from replicas) removed.
 
 Failure detection: every `heartbeat_s` the router GETs /health on each node; `misses` consecutive failures
 mark a node DOWN, one success marks it UP again. Transitions are recorded as events (detection time).
 
-Not yet implemented (week 11): hedged requests, self-healing. Their flags are accepted and reported.
+Self-healing lives in controller/healer.py: it watches this router's failure detector and rebuilds lost
+data on surviving nodes, then updates the shard map the router plans with.
 """
 
 from __future__ import annotations
@@ -25,13 +29,14 @@ import asyncio
 import json
 import random
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 import numpy as np
 
-NOT_IMPLEMENTED = ("hedge", "self_healing")
+NOT_IMPLEMENTED: tuple[str, ...] = ()  # every runtime flag is implemented
 
 
 @dataclass
@@ -46,6 +51,9 @@ class Runtime:
     heartbeat_s: float = 0.5
     misses: int = 3
     request_timeout_s: float = 2.0
+    hedge_quantile: float = 0.95  # hedge a node request slower than this quantile of recent requests
+    hedge_min_ms: float = 2.0  # never hedge below this delay
+    hedge_window: int = 1000  # recent node requests used for the quantile
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "Runtime":
@@ -152,6 +160,7 @@ class Router:
         self.miss = [0] * self.N
         self.inflight = {n: 0 for n in range(self.N)}
         self.events: list[dict] = []
+        self.latencies: deque = deque(maxlen=self.rt.hedge_window)  # recent successful node requests, ms
         self.rng = random.Random(seed)
         self._hb: asyncio.Task | None = None
 
@@ -237,12 +246,58 @@ class Router:
             r = await self.clients[n].post("/search", json={"vectors": [vector], "k": k, "targets": targets})
             r.raise_for_status()
             body = r.json()
-            return n, body, (time.perf_counter() - t) * 1000
+            ms = (time.perf_counter() - t) * 1000
+            self.latencies.append(ms)
+            return n, body, ms
         except httpx.HTTPError:
             self.suspect.add(n)
             return n, None, (time.perf_counter() - t) * 1000
         finally:
             self.inflight[n] -= 1
+
+    def hedge_after_ms(self) -> float | None:
+        """Delay after which a node request is hedged, or None (hedging off or not enough history yet)."""
+        if not self.rt.hedge or len(self.latencies) < 50:
+            return None
+        return max(self.rt.hedge_min_ms, float(np.quantile(self.latencies, self.rt.hedge_quantile)))
+
+    def _alternatives(self, n: int, targets: list[dict]) -> dict[int, list[dict]] | None:
+        """Another live full copy for EVERY target of a request to node n, grouped by node; else None."""
+        alive = self.alive()
+        alt: dict[int, list[dict]] = {}
+        for t in targets:
+            if t["piece"]:
+                return None
+            live = [c for c in self.shards[t["shard"]].copies if c in alive and c != n]
+            if not live:
+                return None
+            alt.setdefault(_choose(live, self.rt.p2c, self.inflight, self.rng), []).append(t)
+        return alt
+
+    async def _dispatch(self, n: int, targets: list[dict], vec: list[float], k: int):
+        """Send one node request, hedging it if it is slow. Returns (results, hedged 0/1)."""
+        after = self.hedge_after_ms()
+        alt = self._alternatives(n, targets) if after is not None else None
+        if not alt:
+            return [await self._send(n, targets, vec, k)], 0
+        first = asyncio.create_task(self._send(n, targets, vec, k))
+        done, _ = await asyncio.wait({first}, timeout=after / 1000)
+        if done:
+            return [first.result()], 0
+        async def send_backup():
+            return await asyncio.gather(*(self._send(m, ts, vec, k) for m, ts in alt.items()))
+
+        backup = asyncio.create_task(send_backup())
+        pending = {first, backup}
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                res = [task.result()] if task is first else list(task.result())
+                if all(body is not None for _, body, _ in res):
+                    for p in pending:
+                        p.cancel()
+                    return res, 1
+        return [first.result()] + list(backup.result()), 1  # both sides failed: let retry handle it
 
     async def query(self, vector, k: int = 10, m: int | None = None) -> dict:
         t0 = time.perf_counter()
@@ -253,9 +308,11 @@ class Router:
 
         plan = plan_query(order, m, self.alive(), self.shards, self.rt, self.inflight, self.rng)
         plans = [plan]
-        hits, answered, failed, node_ms = [], set(), [], {}
+        hits, answered, failed, node_ms, hedged = [], set(), [], {}, 0
         for rnd in range(2 if self.rt.retry else 1):
-            out = await asyncio.gather(*(self._send(n, t, vec, k) for n, t in plan.requests().items()))
+            sent = await asyncio.gather(*(self._dispatch(n, t, vec, k) for n, t in plan.requests().items()))
+            out = [r for results, _ in sent for r in results]
+            hedged += sum(h for _, h in sent)
             round_failed = []
             for n, body, ms in out:
                 node_ms[n] = ms
@@ -277,4 +334,5 @@ class Router:
             "shards_full": sum(len(p.full) for p in plans), "shards_degraded": sum(len(p.degraded) for p in plans),
             "shards_lost": len(plans[-1].lost), "shards_answered": len(answered),
             "nodes_contacted": len(node_ms), "node_failures": failed, "retried": len(plans) > 1, "node_ms": node_ms,
+            "hedged": hedged,
         }
