@@ -56,6 +56,27 @@ Building the real indexes (FAISS HNSW) confirmed the simulation: recall dropped 
 The first failure scenario on the real system (router + nodes, 2 of 4 nodes killed, small test data)
 reproduced the simulation's numbers for all three layouts.
 
+## Results on the real system
+
+8 Docker nodes, full data, 2× storage, 4 nodes killed at once, every one of the 70 possible failures:
+
+| Layout | Average loss | Weak topics (10th percentile) | Worst topic | Shards searched (healthy → failed) | Latency p50 / p99, healthy |
+|---|---|---|---|---|---|
+| Hash | 0.214 | **0.726** | **0.608** | 32 → 25 | 26 / 63 ms |
+| Semantic | 0.196 | 0.526 | 0.224 | 7 → 7 | **15 / 31 ms** |
+| Hybrid | **0.187** | 0.618 | 0.417 | 7 → 10.5 | 18 / 49 ms |
+
+- **Semantic routing is faster:** 4.6× fewer shards per query and about 35–40% lower median latency.
+- **The hybrid nearly doubles semantic's worst topic** (0.224 → 0.417) and closes about half of the gap
+  to hash on weak topics, while losing the least on average. Hash still protects weak topics best.
+- The real system matches the simulation to within 0.004 on every number above.
+- Failed nodes are detected in about **1 second**.
+- The cost: the hybrid's slowest queries are slower than semantic's when nothing has failed (p99 49 ms
+  vs 31 ms, still below hash's 63 ms), because each shard has only one copy that answers queries. Extra
+  copies of the busiest shards are the planned fix.
+- Loss is measured against each layout's own healthy recall: hash starts at 0.999, the semantic layouts
+  at 0.957. That is the price of searching 4.6× fewer shards.
+
 ---
 
 ## How it works
