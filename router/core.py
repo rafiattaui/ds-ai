@@ -5,8 +5,9 @@ For one query vector:
   2. PLAN    walk the ranking until m shards are covered:
                - shard has a live full copy  -> search it on one node (power-of-two-choices between copies)
                - no live full copy, but live backup pieces (hybrid) -> DEGRADED: search its pieces on every
-                 live node AND, if it is one of the normal m, widen the fan-out by one so the next-closest
-                 shard is searched too (no cascade: at most 2m shards, the rule sim Q3 evaluated)
+                 live node. If some pieces are lost too (shard partial) and it is one of the normal m, widen
+                 the fan-out by one so the next-closest shard is searched too (no cascade: at most 2m shards,
+                 the rule sim Q3 evaluated). With every piece alive the shard is complete: nothing is added.
                - nothing live -> LOST; with `fallback` the next-closest shard takes its slot
   3. SEND    one HTTP request per node, listing every shard/piece wanted there, all nodes in parallel.
   4. HEDGE   (optional) if a node request is slower than the recent p95, send the same targets to other
@@ -106,9 +107,10 @@ def plan_query(order: list[int], m: int, alive: set[int], shards: list[ShardInfo
         live_pieces = [n for n in info.piece_nodes if n in alive]
         if rt.degraded_path and live_pieces:
             used += 1
-            # A degraded shard is partial, so also search the next-closest shard. Only for degraded shards
-            # among the normal m (no cascade): the failure path searches at most 2m shards, as in sim Q3.
-            if in_base:
+            # A partial shard (some pieces sit on dead nodes too) also gets the next-closest shard searched.
+            # Only for shards among the normal m (no cascade): the failure path searches at most 2m shards,
+            # as in sim Q3. With every piece alive the shard is complete, so nothing is added.
+            if in_base and len(live_pieces) < len(info.piece_nodes):
                 slots += 1
             if s not in skip:
                 p.degraded.append((s, live_pieces))

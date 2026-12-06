@@ -34,16 +34,26 @@ def test_dead_copy_uses_the_other_replica():
     assert p.full == [(1, 2)]
 
 
-def test_hybrid_dead_home_goes_degraded_and_widens_fanout():
-    p = plan_query([0, 1, 2, 3], 2, {1, 2}, HYB, RT, {}, RNG)  # node 0 dead: shard 0 primary gone
+# 4 nodes, hybrid; shards 0 and 3 both have their home on node 0.
+HYB4 = [ShardInfo([0], [1, 2, 3]), ShardInfo([1], [0, 2, 3]), ShardInfo([2], [0, 1, 3]), ShardInfo([0], [1, 2, 3])]
+
+
+def test_hybrid_dead_home_with_all_pieces_alive_is_degraded_but_complete():
+    p = plan_query([0, 1, 2, 3], 2, {1, 2}, HYB, RT, {}, RNG)  # node 0 dead; shard 0's pieces on 1, 2 alive
     assert p.degraded == [(0, [1, 2])]
-    assert [s for s, _ in p.full] == [1, 2]  # m=2 plus one extra slot for the degraded shard
+    assert [s for s, _ in p.full] == [1]  # complete from its pieces: no extra shard
+
+
+def test_hybrid_partial_shard_widens_fanout():
+    p = plan_query([0, 1, 2, 3], 2, {1, 2}, HYB4, RT, {}, RNG)  # nodes 0 and 3 dead: shard 0 lost a piece
+    assert p.degraded == [(0, [1, 2])]
+    assert [s for s, _ in p.full] == [1, 2]  # m=2 plus one extra slot for the partial shard
 
 
 def test_extra_shards_do_not_cascade():
-    # Node 0 dead: shards 0 and 3 are both degraded. Only shard 0 is in the normal m=1, so exactly one
-    # extra slot is added; the extra shard (3) being degraded does not add another.
-    p = plan_query([0, 3, 1, 2], 1, {1, 2}, HYB, RT, {}, RNG)
+    # Nodes 0 and 3 dead: shards 0 and 3 are both partial. Only shard 0 is in the normal m=1, so exactly one
+    # extra slot is added; the extra shard (3) being partial does not add another.
+    p = plan_query([0, 3, 1, 2], 1, {1, 2}, HYB4, RT, {}, RNG)
     assert [s for s, _ in p.degraded] == [0, 3] and p.full == []
 
 

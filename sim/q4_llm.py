@@ -53,7 +53,8 @@ def ask(client: httpx.Client, llm: dict, seed: int, text: str) -> str:
         "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}],
         "format": SCHEMA,
         "stream": False,
-        "options": {"temperature": llm["temperature"], "seed": seed, "num_predict": 32},
+        "options": {"temperature": llm["temperature"], "seed": seed, "num_predict": 32,
+                    **({"num_ctx": llm["num_ctx"]} if llm.get("num_ctx") else {})},
     })
     r.raise_for_status()
     try:

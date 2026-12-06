@@ -19,6 +19,9 @@ latency and throughput, loss and topic recall under failure, and H3: the hybrid'
 semantic and the share of the gap to hash it closes, per N).
 
 Network scenarios: the same metrics per network condition, plus a p50 / p99 matrix (layout x condition).
+Kill-set reports end with 95% confidence intervals (analysis/stats.py: bootstrap over the test questions,
+stratified by topic) for recall, loss and the topic metrics, paired differences between layouts, and the
+share of the semantic-to-hash gap the hybrid closes.
 Writes summary.json next to the (last) run file.
 """
 
@@ -35,6 +38,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from analysis import stats  # noqa: E402
 from prep.config import data_dir, load_config  # noqa: E402
 from prep.data import NO_TOPIC, OTHER_TOPIC  # noqa: E402
 
@@ -250,7 +254,40 @@ def report_kills(sc, df, events, topics, cfg, data) -> dict:
             print(f"{L:<16} {summary[L]['healthy']['recall'] - f['recall']:>7.3f}/{r['loss']:<7.3f} "
                   f"{f['topic_p10']:>9.3f}/{r['topic_p10']:<8.3f} {f['topic_worst']:>8.3f}/{r['topic_worst']:<7.3f} "
                   f"{r['n_sets']:>4}{flag}")
-    return {"scenario": sc["name"], "summary": summary, "simulated_same_sets": sim}
+    ci = confidence(df, topics)
+    if ci:
+        print_ci(ci)
+    return {"scenario": sc["name"], "summary": summary, "simulated_same_sets": sim, "ci": ci}
+
+
+def confidence(df: pd.DataFrame, topics: np.ndarray, col: str = "recall", n_boot: int = stats.N_BOOT) -> dict | None:
+    """Bootstrap intervals for the kill-set metrics of `col` (recall here; answer correctness in rag_accuracy)."""
+    if not (df["phase"] == "failed").any():
+        return None
+    mats = {L: stats.kill_matrices(g, col, len(topics)) for L, g in df.groupby("layout", sort=False)}
+    return stats.bootstrap(mats, stats.topic_matrix(topics, BACKGROUND), stats.resample_counts(topics, n_boot))
+
+
+NAN3 = (float("nan"),) * 3
+
+
+def print_ci(ci: dict, what: str = "recall") -> None:
+    print(f"\n{ci['level']:.0%} intervals: bootstrap over the test questions (stratified by topic, {ci['n_boot']} "
+          f"resamples; failure sets are enumerated, not resampled)")
+    print(f"{'layout':<16} {'healthy ' + what:>24} {'loss':>21} {'topic10':>21} {'worst':>21}")
+    for L, x in ci["layouts"].items():
+        print(f"{L:<16} {stats.fmt_ci(x['healthy'], '.4f'):>24} {stats.fmt_ci(x.get('loss', NAN3)):>21} "
+              f"{stats.fmt_ci(x.get('topic_p10', NAN3)):>21} {stats.fmt_ci(x.get('topic_worst', NAN3)):>21}")
+    print("paired differences (same questions in both layouts):")
+    for pair, x in ci["pairs"].items():
+        a, b = pair.split("-", 1)
+        print(f"  {a + ' - ' + b:<30} loss {stats.fmt_ci(x.get('loss', NAN3), '+.3f'):<25} "
+              f"topic10 {stats.fmt_ci(x.get('topic_p10', NAN3), '+.3f'):<25} "
+              f"worst {stats.fmt_ci(x.get('topic_worst', NAN3), '+.3f')}")
+    gc = ci.get("gap_closed")
+    if gc:
+        print(f"share of the semantic-to-hash gap closed by the hybrid: topic10 {stats.fmt_ci(gc['topic_p10'], pct=True)}, "
+              f"worst {stats.fmt_ci(gc['topic_worst'], pct=True)}")
 
 
 def report_scaling(sc, df, events, topics, cfg, data) -> dict:
@@ -281,24 +318,21 @@ def report_scaling(sc, df, events, topics, cfg, data) -> dict:
 
     trend = {}
     if {"hash", "semantic", "hybrid"} <= set(layouts):
-        print("\nH3: hybrid vs semantic under failure, per N (gap closed = share of the semantic-to-hash gap)")
-        print(f"{'N':>2} {'t10 sem':>8} {'hyb':>6} {'hash':>6} {'gain':>6} {'closed':>7} | "
-              f"{'worst sem':>9} {'hyb':>6} {'hash':>6} {'gain':>6} {'closed':>7}")
+        print("\nH3: hybrid vs semantic under failure, per N (gain = hybrid - semantic; closed = share of the "
+              "semantic-to-hash gap; 95% bootstrap intervals)")
+        print(f"{'N':>2} {'t10 sem':>8} {'hyb':>6} {'hash':>6} {'gain':>25} {'closed':>18} | {'worst gain':>25} "
+              f"{'closed':>18}")
         for N, r in per_n.items():
-            f = {L: r["summary"].get(L, {}).get("failed") or {} for L in ("semantic", "hybrid", "hash")}
-            if not all(f.values()):
+            ci = r.get("ci") or {}
+            pair, gap = ci.get("pairs", {}).get("hybrid-semantic"), ci.get("gap_closed")
+            lay = ci.get("layouts", {})
+            if not (pair and gap and "topic_p10" in pair):
                 continue
-            row = {}
-            cells = []
-            for key in ("topic_p10", "topic_worst"):
-                sem, hyb, hsh = (f[L][key] for L in ("semantic", "hybrid", "hash"))
-                gap = hsh - sem
-                closed = (hyb - sem) / gap if gap > 1e-6 else float("nan")
-                row[key] = {"semantic": sem, "hybrid": hyb, "hash": hsh, "gain": hyb - sem, "closed": closed}
-                cells.append(f"{sem:>{8 if key == 'topic_p10' else 9}.3f} {hyb:>6.3f} {hsh:>6.3f} {hyb - sem:>+6.3f} "
-                             (f"{closed * 100:>6.0f}%" if np.isfinite(closed) else f"{'-':>7}"))
-            trend[N] = row
-            print(f"{N:>2} {cells[0]} | {cells[1]}")
+            trend[N] = {"gain": {k: pair[k] for k in stats.GAP_KEYS}, "closed": gap}
+            sem, hyb, hsh = (lay[L]["topic_p10"][0] for L in ("semantic", "hybrid", "hash"))
+            print(f"{N:>2} {sem:>8.3f} {hyb:>6.3f} {hsh:>6.3f} {stats.fmt_ci(pair['topic_p10'], '+.3f'):>25} "
+                  f"{stats.fmt_ci(gap['topic_p10'], pct=True):>18} | {stats.fmt_ci(pair['topic_worst'], '+.3f'):>25} "
+                  f"{stats.fmt_ci(gap['topic_worst'], pct=True):>18}")
     return {"scenario": sc["name"], "per_nodes": {str(N): r for N, r in per_n.items()}, "h3": trend}
 
 

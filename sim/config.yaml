@@ -53,3 +53,5 @@ llm:
   top_k_context: 5              # retrieved chunks given to the LLM
   temperature: 0
   timeout_s: 120
+  num_ctx: 8192                 # context window; 5 abstracts + question must fit (Ollama's default may be smaller)
+  parallel: 4                   # concurrent requests (rag_accuracy); Ollama serves OLLAMA_NUM_PARALLEL at once

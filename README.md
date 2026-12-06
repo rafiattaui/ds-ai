@@ -36,8 +36,8 @@ storage cost?
 | 10 | Export layouts, shard node, Docker cluster | Done |
 | 10 | Router (routing, failure detection, backup path), first failure scenario | Done |
 | 11 | 8-node scenario, hot-shard replicas, hedging, self-healing, skewed traffic | Done (code) |
-| 11 | Network delay, scaling sweep (2–8 nodes) | Next |
-| 12 | Experiments, LLM accuracy runs, charts | Planned |
+| 11 | Network delay, scaling sweep (2–8 nodes), RAG accuracy from logs, confidence intervals, run-everything script | Done (code) |
+| 12 | Experiments, LLM accuracy runs, charts | Next |
 | 13 | Report, paper, presentation | Planned |
 
 ## Results so far (simulation)
@@ -203,6 +203,29 @@ file); `--nodes 2,4` runs only some sizes. Run `net_N8` with and without `--runt
 Re-print a report any time with `uv run python analysis/scenario_report.py <run.jsonl>`. Give it several
 `run.jsonl` files of the same scenario to report them together (each layout may appear in only one).
 
+Reports end with **95% confidence intervals**: the 1,000 test questions are resampled (within each topic)
+1,000 times and every metric is recomputed. Differences between layouts get paired intervals (both layouts
+answer the same questions), e.g. "hybrid − semantic, 10th-percentile topic recall: +0.09 [+0.07, +0.11]".
+
+### 6. RAG answer accuracy
+```bash
+uv run python analysis/rag_accuracy.py results/scenarios/scale/full/<timestamp>/run.jsonl --nodes 8
+```
+Asks the LLM (Ollama, settings in `sim/config.yaml`) each question with the top-5 chunks the system
+actually retrieved, healthy and in every failure set, plus two references: no context and the right
+abstract. Reports accuracy, its drop under failure and per-topic accuracy (with confidence intervals), and
+whether topics that lose recall also lose accuracy. Answers are cached, and identical contexts are asked
+only once. `--dry-run` counts the LLM calls first; `--sets 20` or `--questions 500` makes it smaller.
+
+### 7. Run everything
+```bash
+tmux new -s runs
+bash experiments/run_all.sh 2>&1 | tee results/run_all_console.log
+```
+Exports whatever is missing, then runs `heal_N8`, `hot_N8`, `net_N8` (each with and without its feature),
+`scale`, and RAG accuracy, printing each report as it finishes (roughly 5–6 hours). `bash
+experiments/run_all.sh heal net` runs only some steps. Full logs go to `results/run_all/<timestamp>/`.
+
 To run the router as a standalone service instead:
 ```bash
 LAYOUT_DIR=data/full/configs/hybrid_N4 ENDPOINTS=experiments/generated/hybrid_N4.endpoints.json   uv run uvicorn --factory router.app:from_env --port 8000
@@ -230,7 +253,11 @@ experiments/
   scenarios/            scenarios (kill2_N4, kill4_N8, hot_N8, heal_N8, net_N8, scale)
   cluster.py            start/stop/kill nodes with Docker Compose; network delay with tc netem
   run_scenario.py       run a scenario: traffic + node kills, one log line per query
-analysis/             scenario_report.py: metrics from a scenario log
+  run_all.sh            every remaining experiment in one go
+analysis/
+  scenario_report.py    metrics from a scenario log (+ confidence intervals)
+  stats.py              bootstrap confidence intervals
+  rag_accuracy.py       LLM answer accuracy from a scenario log
 tests/                unit tests (uv run pytest)
 data/, results/       generated outputs (not in git)
 ```
