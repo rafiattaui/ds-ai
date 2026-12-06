@@ -13,6 +13,12 @@ traffic actually sent, so real and simulated numbers compare one to one.
 Sequential scenarios (self-healing), per layout averaged over sequences: the same metrics in time windows
 (healthy, after the 1st failure before / after healing finished, after the 2nd failure), plus detection
 time, healing time, shards rebuilt, data moved and data lost.
+
+Node-count sweeps (`nodes: [2, 4, ...]`): the kill-set report for every N, then a summary across N (healthy
+latency and throughput, loss and topic recall under failure, and H3: the hybrid's topic-level gain over
+semantic and the share of the gap to hash it closes, per N).
+
+Network scenarios: the same metrics per network condition, plus a p50 / p99 matrix (layout x condition).
 Writes summary.json next to the (last) run file.
 """
 
@@ -196,8 +202,13 @@ def report(run_files, config: str = "sim/config.yaml", subsample: int | None = N
     df = per_query_metrics(df, truth, chunk_doc, test["gold_doc"].to_numpy(), sc["k"])
     topics = test["topic"].to_numpy()
 
-    if sc["failures"].get("mode") == "sequential":
+    mode = sc["failures"].get("mode")
+    if mode == "sequential":
         out = report_sequential(sc, df, events, topics)
+    elif mode == "network":
+        out = report_network(sc, df, topics)
+    elif isinstance(sc["nodes"], list):
+        out = report_scaling(sc, df, events, topics, cfg, data)
     else:
         out = report_kills(sc, df, events, topics, cfg, data)
     (run_files[-1].parent / "summary.json").write_text(json.dumps(out, indent=2, default=float), encoding="utf-8")
@@ -217,7 +228,8 @@ def report_kills(sc, df, events, topics, cfg, data) -> dict:
         summary[layout] = {"healthy": healthy, "failed": failed, "detect_s_mean": float(np.mean(det)) if det else None}
     sim = simulate_same_sets(cfg, data, sc, df) if (df["phase"] == "failed").any() else {}
 
-    kd, N = sc["failures"]["kill"], sc["nodes"]
+    failed_sets = df.loc[df["phase"] == "failed", "kill_set"]
+    kd, N = (len(failed_sets.iloc[0]) if len(failed_sets) else 0), sc["nodes"]
     print(f"\n{sc['name']}: {N} nodes, {kd} killed at once (mean over every set of dead nodes); "
           f"runtime hedge={sc['runtime'].get('hedge')}")
     _table_header()
@@ -239,6 +251,93 @@ def report_kills(sc, df, events, topics, cfg, data) -> dict:
                   f"{f['topic_p10']:>9.3f}/{r['topic_p10']:<8.3f} {f['topic_worst']:>8.3f}/{r['topic_worst']:<7.3f} "
                   f"{r['n_sets']:>4}{flag}")
     return {"scenario": sc["name"], "summary": summary, "simulated_same_sets": sim}
+
+
+def report_scaling(sc, df, events, topics, cfg, data) -> dict:
+    """The kill-set report at every node count, then the trends across N."""
+    per_n = {}
+    for N in sorted(int(n) for n in df["nodes"].unique()):
+        per_n[N] = report_kills({**sc, "nodes": N}, df[df["nodes"] == N], [e for e in events if e.get("nodes") == N],
+                                topics, cfg, data)
+    layouts = list(dict.fromkeys(df["layout"]))
+
+    print(f"\n{sc['name']}: scaling summary (healthy: latency and throughput; failed: mean over every set of dead "
+          f"nodes, kill = {sc['failures']['kill']})")
+    print(f"{'layout':<16} {'N':>2} {'dead':>4} {'p50ms':>6} {'p99ms':>6} {'qps':>6} {'nodes':>5} | "
+          f"{'loss':>6} {'topic10':>8} {'worst':>6} {'gold':>6} | {'sim loss':>8} {'sim t10':>8}")
+    for L in layouts:
+        for N, r in per_n.items():
+            s = r["summary"].get(L)
+            if not s:
+                continue
+            h, f = s["healthy"], s["failed"]
+            sim = r["simulated_same_sets"].get(L, {})
+            dead = len(df.loc[(df["nodes"] == N) & (df["phase"] == "failed"), "kill_set"].iloc[0]) if f else 0
+            loss = h["recall"] - f["recall"] if f else float("nan")
+            print(f"{L:<16} {N:>2} {dead:>4} {h['p50_ms']:>6.1f} {h['p99_ms']:>6.1f} {_fmt(h['qps'], '.0f', 6)} "
+                  f"{h['nodes']:>5.1f} | {_fmt(loss, '.3f', 6)} {_fmt(f.get('topic_p10', np.nan), '.3f', 8)} "
+                  f"{_fmt(f.get('topic_worst', np.nan), '.3f', 6)} {_fmt(f.get('gold_hit', np.nan), '.3f', 6)} | "
+                  f"{_fmt(sim.get('loss', np.nan), '.3f', 8)} {_fmt(sim.get('topic_p10', np.nan), '.3f', 8)}")
+
+    trend = {}
+    if {"hash", "semantic", "hybrid"} <= set(layouts):
+        print("\nH3: hybrid vs semantic under failure, per N (gap closed = share of the semantic-to-hash gap)")
+        print(f"{'N':>2} {'t10 sem':>8} {'hyb':>6} {'hash':>6} {'gain':>6} {'closed':>7} | "
+              f"{'worst sem':>9} {'hyb':>6} {'hash':>6} {'gain':>6} {'closed':>7}")
+        for N, r in per_n.items():
+            f = {L: r["summary"].get(L, {}).get("failed") or {} for L in ("semantic", "hybrid", "hash")}
+            if not all(f.values()):
+                continue
+            row = {}
+            cells = []
+            for key in ("topic_p10", "topic_worst"):
+                sem, hyb, hsh = (f[L][key] for L in ("semantic", "hybrid", "hash"))
+                gap = hsh - sem
+                closed = (hyb - sem) / gap if gap > 1e-6 else float("nan")
+                row[key] = {"semantic": sem, "hybrid": hyb, "hash": hsh, "gain": hyb - sem, "closed": closed}
+                cells.append(f"{sem:>{8 if key == 'topic_p10' else 9}.3f} {hyb:>6.3f} {hsh:>6.3f} {hyb - sem:>+6.3f} "
+                             (f"{closed * 100:>6.0f}%" if np.isfinite(closed) else f"{'-':>7}"))
+            trend[N] = row
+            print(f"{N:>2} {cells[0]} | {cells[1]}")
+    return {"scenario": sc["name"], "per_nodes": {str(N): r for N, r in per_n.items()}, "h3": trend}
+
+
+def _describe(c: dict) -> str:
+    parts = []
+    if c.get("delay_ms") or c.get("jitter_ms"):
+        parts.append(f"delay {c.get('delay_ms', 0):g} +- {c.get('jitter_ms', 0):g} ms")
+    if c.get("loss_pct"):
+        parts.append(f"loss {c['loss_pct']:g}%")
+    if parts:
+        nodes = c.get("nodes", "all")
+        parts.append("on every node" if nodes in (None, "all") else f"on nodes {nodes}")
+    return ", ".join(parts) or "no emulation"
+
+
+def report_network(sc, df, topics) -> dict:
+    conds = sc["failures"]["conditions"]
+    names = [c["name"] for c in conds]
+    summary = {}
+    for layout, g in df.groupby("layout", sort=False):
+        summary[layout] = {c: group_stats(g[g["phase"] == c], topics) for c in names if (g["phase"] == c).any()}
+
+    print(f"\n{sc['name']}: {sc['nodes']} nodes, no failures, one block of passes per network condition "
+          f"(netem on the nodes' replies); runtime hedge={sc['runtime'].get('hedge')}")
+    for c in conds:
+        print(f"  {c['name']:<14} {_describe(c)}")
+    _table_header()
+    for L, s in summary.items():
+        base = s.get(names[0], {}).get("recall", np.nan)
+        for c, x in s.items():
+            if x:
+                _table_row(L, c, x, base - x["recall"])
+    print(f"(loss = recall vs the '{names[0]}' condition: should be ~0, the network changes latency only)")
+    print("\np50 / p99 latency, ms")
+    print(f"{'layout':<16} " + " ".join(f"{c:>15}" for c in names))
+    for L, s in summary.items():
+        print(f"{L:<16} " + " ".join(f"{s[c]['p50_ms']:>6.1f} /{s[c]['p99_ms']:>7.1f}" if s.get(c) else f"{'-':>15}"
+                                     for c in names))
+    return {"scenario": sc["name"], "summary": summary}
 
 
 MIN_COVERAGE = 0.9  # topic metrics need a window that asked (almost) every test question

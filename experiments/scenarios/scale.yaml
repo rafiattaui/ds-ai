@@ -1,0 +1,37 @@
+# Scenario 6: scaling (H3). The same three layouts at 2, 4, 6 and 8 nodes with 1 fast core per node at every
+# N (identical per-node resources), half the nodes killed, every set. Healthy passes show latency and
+# throughput as nodes are added; failed passes show whether the hybrid's topic-level advantage over
+# semantic grows with N (sim Q3: small at N=4, large at N=8). At N=2 the surviving node holds a full copy
+# (or the full backup) of every shard, so nothing is lost: the baseline.
+#
+# Export the missing node counts first (kill2_N4 and kill4_N8 made N=4 and N=8):
+#   for N in 2 4 6 8; do for L in hash semantic hybrid; do
+#     [ -f data/full/configs/${L}_N$N/manifest.json ] || \
+#       uv run python -m prep.export --config sim/config.yaml --layout experiments/layouts/$L.yaml --nodes $N --verify
+#   done; done
+# Run (2 + 6 + 20 + 70 failure sets per layout, ~1.5 h on the GB10; use tmux):
+#   uv run python experiments/run_scenario.py experiments/scenarios/scale.yaml
+# Shorter: --sample-sets 20 (at most 20 sets per N), or --nodes 2,4,6 to leave out N=8.
+name: scale
+layouts: [hash, semantic, hybrid]
+nodes: [2, 4, 6, 8]
+k: 10
+concurrency: 8
+healthy_passes: 2
+failures:
+  kill: 0.5                        # half the nodes at every N: 1, 2, 3, 4 dead
+  sets: all
+  settle_s: 3.0
+runtime:                           # identical to kill4_N8
+  p2c: true
+  retry: true
+  hedge: false
+  fallback: true
+  degraded_path: true
+  self_healing: false
+  heartbeat_s: 0.5
+  misses: 3
+  request_timeout_s: 2.0
+cluster:
+  backend: docker
+  cores_per_node: 1

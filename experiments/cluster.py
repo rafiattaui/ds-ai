@@ -6,6 +6,8 @@
     uv run python experiments/cluster.py revive data/full/configs/hybrid_N4 1 3
     uv run python experiments/cluster.py down   data/full/configs/hybrid_N4
     uv run python experiments/cluster.py cores                                 # show CPU core types
+    uv run python experiments/cluster.py delay  data/full/configs/hybrid_N4 --ms 5 --jitter-ms 1 [--loss-pct 1] [--nodes 0]
+    uv run python experiments/cluster.py clear  data/full/configs/hybrid_N4    # remove the network emulation
 
 Options for `up`: --cores-per-node 2 (default) --cpus "0-7" (explicit core list) --reserve 2 (cores kept
 free for router + load generator) --port-base 8100 --no-build --dry-run (write files only).
@@ -16,6 +18,9 @@ What it guarantees
   (the GB10 mixes performance and efficiency cores; mixed nodes would distort latency and load results).
 - `restart: "no"`: a killed node stays dead until revived, so failures are real for the experiment.
 - After start, each node's /held is checked against the manifest (right shards and pieces on the right node).
+- `delay` emulates network distance with `tc netem` inside the chosen containers (default: all): every packet
+  a node sends (its replies and heartbeat answers) is delayed by --ms +- --jitter-ms (uniform) and dropped
+  with probability --loss-pct. `clear` removes it; a fresh `up` also starts without it.
 - Writes experiments/generated/<layout>.yml (compose) and <layout>.endpoints.json (node URLs for the router,
   from the host and from inside the compose network). Both contain absolute paths and are gitignored.
 """
@@ -167,6 +172,41 @@ def get_json(url: str, timeout: float = 2.0):
         return json.loads(r.read())
 
 
+# --------------------------------------------------------------------------------------------- network (tc netem)
+
+
+def netem_args(delay_ms: float = 0, jitter_ms: float = 0, loss_pct: float = 0) -> list[str]:
+    """tc command for one node's outgoing traffic: fixed delay, uniform jitter, random packet loss."""
+    args = ["tc", "qdisc", "replace", "dev", "eth0", "root", "netem"]
+    if delay_ms or jitter_ms:
+        args += ["delay", f"{delay_ms:g}ms"] + ([f"{jitter_ms:g}ms"] if jitter_ms else [])
+    if loss_pct:
+        args += ["loss", f"{loss_pct:g}%"]
+    return args
+
+
+def shape(nodes, delay_ms: float = 0, jitter_ms: float = 0, loss_pct: float = 0) -> None:
+    if not (delay_ms or jitter_ms or loss_pct):
+        clear(nodes)
+        return
+    for i in nodes:
+        r = docker("exec", f"{PROJECT}-node{i}", *netem_args(delay_ms, jitter_ms, loss_pct), check=False)
+        if r.returncode:
+            raise SystemExit(f"tc netem failed on node{i}: {r.stderr.strip()} "
+                             "(the image needs iproute2 and the container NET_ADMIN; rebuild with `up`)")
+
+
+def clear(nodes) -> None:
+    for i in nodes:  # fails harmlessly when no netem is installed
+        docker("exec", f"{PROJECT}-node{i}", "tc", "qdisc", "del", "dev", "eth0", "root", check=False)
+
+
+def netem_state(i: int) -> str:
+    out = docker("exec", f"{PROJECT}-node{i}", "tc", "qdisc", "show", "dev", "eth0", check=False).stdout
+    line = next((ln for ln in out.splitlines() if "netem" in ln), "")
+    return line.split("netem", 1)[1].split("seed")[0].strip() if line else ""
+
+
 # --------------------------------------------------------------------------------------------- commands
 
 
@@ -248,8 +288,9 @@ def cmd_status(a) -> None:
         try:
             h = get_json(f"{url}/health", timeout=1.0)
             st = get_json(f"{url}/stats", timeout=1.0)
+            net = netem_state(i)
             print(f"  node{i}: container={state:<8} health=ok  shards={h['shards']} pieces={h['pieces']} "
-                  f"requests={st['total_requests']} cores={eps['cores'][i]}")
+                  f"requests={st['total_requests']} cores={eps['cores'][i]}" + (f"  netem: {net}" if net else ""))
         except (URLError, OSError, ValueError):
             print(f"  node{i}: container={state:<8} health=DOWN")
 
@@ -264,6 +305,22 @@ def cmd_revive(a) -> None:
     for i in a.nodes:
         docker("start", f"{PROJECT}-node{i}")
         print(f"started node{i} (reloads its manifest assignment)")
+
+
+def _nodes_or_all(a) -> list[int]:
+    return a.nodes or list(range(load_manifest(Path(a.layout).resolve())["nodes_count"]))
+
+
+def cmd_delay(a) -> None:
+    nodes = _nodes_or_all(a)
+    shape(nodes, a.ms, a.jitter_ms, a.loss_pct)
+    print(f"nodes {nodes}: delay {a.ms:g} ms +- {a.jitter_ms:g} ms, loss {a.loss_pct:g}%")
+
+
+def cmd_clear(a) -> None:
+    nodes = _nodes_or_all(a)
+    clear(nodes)
+    print(f"nodes {nodes}: network emulation removed")
 
 
 def cmd_down(a) -> None:
@@ -303,9 +360,18 @@ def main(argv=None):
         p.add_argument("layout")
         p.add_argument("nodes", type=int, nargs="+")
     sub.add_parser("cores")
+    d = sub.add_parser("delay", help="tc netem on the nodes' outgoing traffic")
+    d.add_argument("layout")
+    d.add_argument("--ms", type=float, default=0.0, help="fixed delay per packet")
+    d.add_argument("--jitter-ms", type=float, default=0.0, help="+- uniform jitter")
+    d.add_argument("--loss-pct", type=float, default=0.0, help="packet loss, percent")
+    d.add_argument("--nodes", type=int, nargs="*", default=None, help="default: every node")
+    c = sub.add_parser("clear", help="remove the network emulation")
+    c.add_argument("layout")
+    c.add_argument("--nodes", type=int, nargs="*", default=None)
     a = ap.parse_args(argv)
     {"up": cmd_up, "status": cmd_status, "kill": cmd_kill, "revive": cmd_revive, "down": cmd_down,
-     "cores": cmd_cores}[a.cmd](a)
+     "cores": cmd_cores, "delay": cmd_delay, "clear": cmd_clear}[a.cmd](a)
 
 
 if __name__ == "__main__":

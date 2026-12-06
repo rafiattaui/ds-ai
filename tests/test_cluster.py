@@ -7,7 +7,7 @@ import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-from cluster import assign_cores, compose_yaml, parse_cpus  # noqa: E402
+from cluster import assign_cores, compose_yaml, netem_args, parse_cpus  # noqa: E402
 
 # The real GB10 (from `cluster.py cores`): two clusters of 10; in each, cores 0-4 efficient, 5-9 fast.
 FAST = {5, 6, 7, 8, 9, 15, 16, 17, 18, 19}
@@ -71,3 +71,11 @@ def test_compose_is_valid_and_complete(tmp_path):
     assert n1["restart"] == "no" and "NET_ADMIN" in n1["cap_add"]
     assert n1["ports"] == ["8101:8000"]
     assert n1["volumes"][0].endswith(":/layout:ro")
+
+
+def test_netem_command():
+    base = ["tc", "qdisc", "replace", "dev", "eth0", "root", "netem"]
+    assert netem_args(5, 1) == base + ["delay", "5ms", "1ms"]
+    assert netem_args(1.5) == base + ["delay", "1.5ms"]
+    assert netem_args(1, 0.5, 1) == base + ["delay", "1ms", "0.5ms", "loss", "1%"]
+    assert netem_args(loss_pct=0.5) == base + ["loss", "0.5%"]

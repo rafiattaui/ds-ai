@@ -156,9 +156,13 @@ uv run python experiments/cluster.py up     data/full/configs/hybrid_N4  # start
 uv run python experiments/cluster.py status data/full/configs/hybrid_N4
 uv run python experiments/cluster.py kill   data/full/configs/hybrid_N4 1   # simulate a node failure
 uv run python experiments/cluster.py revive data/full/configs/hybrid_N4 1
+uv run python experiments/cluster.py delay  data/full/configs/hybrid_N4 --ms 5 --jitter-ms 1   # slow network
+uv run python experiments/cluster.py clear  data/full/configs/hybrid_N4                        # normal network
 uv run python experiments/cluster.py down   data/full/configs/hybrid_N4
 ```
 Nodes are reachable at `http://127.0.0.1:8100`, `8101`, … Each is pinned to its own fast CPU cores.
+`delay` uses Linux `tc netem` inside the containers to delay (and optionally drop, `--loss-pct 1`) the
+packets the nodes send, on every node or only some (`--nodes 0`).
 
 ### 5. Run a failure scenario
 ```bash
@@ -175,6 +179,8 @@ see that the real system and the simulation agree.
 | `kill4_N8.yaml` | 8 (1 core each) | 4 | all 70 (~1 h) | half the cluster down; where the hybrid's gain is largest |
 | `hot_N8.yaml` | 8 (1 core each) | 4 | 20 sampled | do extra copies of busy shards fix the hybrid's slow tail? (2× and 2.25× layouts) |
 | `heal_N8.yaml` | 8 (1 core each) | 2, one after another | 3 sequences | does self-healing let the cluster survive a second failure? |
+| `net_N8.yaml` | 8 (1 core each) | none | 5 network conditions | added delay, jitter, packet loss and one slow node: who suffers most? |
+| `scale.yaml` | 2, 4, 6, 8 (1 core each) | half | all (~1.5 h) | does the hybrid's advantage grow with cluster size? |
 
 `kill4_N8` needs the 8-node layouts: run step 3 again with `--nodes 8`.
 
@@ -190,6 +196,9 @@ Useful options:
 
 `hot_N8` also needs the 2.25× layouts: run step 3 with `--nodes 8` for `semantic_225` and `hybrid_hot_225`.
 Run `heal_N8` twice, with and without `--runtime self_healing=false`, to see what healing buys.
+`scale` needs every layout exported at 2, 4, 6 and 8 nodes (the export loop is at the top of the scenario
+file); `--nodes 2,4` runs only some sizes. Run `net_N8` with and without `--runtime hedge=true`. With
+`--backend process` the network is emulated inside the router (delay and jitter only roughly match netem).
 
 Re-print a report any time with `uv run python analysis/scenario_report.py <run.jsonl>`. Give it several
 `run.jsonl` files of the same scenario to report them together (each layout may appear in only one).
@@ -218,8 +227,8 @@ router/               query router: core.py (routing, health checks, backup path
 controller/           healer.py: self-healing (rebuild a dead node's data on the survivors)
 experiments/
   layouts/              hash.yaml, semantic.yaml, hybrid.yaml
-  scenarios/            failure scenarios (kill2_N4, kill4_N8, hot_N8, heal_N8)
-  cluster.py            start/stop/kill nodes with Docker Compose
+  scenarios/            scenarios (kill2_N4, kill4_N8, hot_N8, heal_N8, net_N8, scale)
+  cluster.py            start/stop/kill nodes with Docker Compose; network delay with tc netem
   run_scenario.py       run a scenario: traffic + node kills, one log line per query
 analysis/             scenario_report.py: metrics from a scenario log
 tests/                unit tests (uv run pytest)

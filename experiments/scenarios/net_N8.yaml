@@ -1,0 +1,38 @@
+# Scenario 5: network distance. No node fails; each block of passes runs under one network condition, made
+# with `tc netem` on the nodes' outgoing traffic (their replies). A query waits for the slowest node it
+# asked: hash asks ~7 of 8 nodes per query, the semantic layouts ~4-6, so jitter and packet loss should
+# raise hash's tail most (H1 under a real network). One slow node (a straggler) tests the choice of copies:
+# replica layouts can send work to the other copy (p2c, and hedging when on); the 2x hybrid has one serving
+# copy per shard, so it cannot; hybrid_hot_225 can for its hot shards.
+#
+# Needs the 8-node exports of kill4_N8 and hot_N8. Run, then the hedging ablation:
+#   uv run python experiments/run_scenario.py experiments/scenarios/net_N8.yaml
+#   uv run python experiments/run_scenario.py experiments/scenarios/net_N8.yaml --runtime hedge=true
+name: net_N8
+layouts: [hash, semantic, hybrid, hybrid_hot_225]
+nodes: 8
+k: 10
+concurrency: 8
+failures:
+  mode: network
+  passes: 2                        # per condition: 2,000 queries, so p99 rests on ~20 queries
+  warmup_queries: 200              # per condition, not logged: refills the router's latency window
+  conditions:                      # delay_ms +- jitter_ms (uniform), loss_pct; nodes: all (default) or a list
+    - {name: none}
+    - {name: delay_1ms, delay_ms: 1, jitter_ms: 0.5}                  # same rack
+    - {name: delay_5ms, delay_ms: 5, jitter_ms: 2}                    # across zones of a datacenter
+    - {name: loss_1pct, delay_ms: 1, jitter_ms: 0.5, loss_pct: 1}     # lossy links: TCP retransmissions
+    - {name: straggler, delay_ms: 20, jitter_ms: 5, nodes: [0]}       # one slow node
+runtime:
+  p2c: true
+  retry: true
+  hedge: false                     # rerun with --runtime hedge=true
+  fallback: true
+  degraded_path: true
+  self_healing: false
+  heartbeat_s: 0.5
+  misses: 3
+  request_timeout_s: 2.0
+cluster:
+  backend: docker
+  cores_per_node: 1
