@@ -217,14 +217,36 @@ abstract. Reports accuracy, its drop under failure and per-topic accuracy (with 
 whether topics that lose recall also lose accuracy. Answers are cached, and identical contexts are asked
 only once. `--dry-run` counts the LLM calls first; `--sets 20` or `--questions 500` makes it smaller.
 
+Layouts with the same storage lose about the same amount of data on average, so their mean accuracy under
+failure is nearly equal by construction. The report therefore also gives the spread over failure sets: the
+worst set's accuracy, the standard deviation across sets, the share of sets with a large drop, and the share
+of queries that lose (almost) all their results. A run with several kill counts (`kills_N8`) is reported per
+number of dead nodes.
+
+The LLM is the slow part (about 1.4 prompts/s on the GB10 with one request at a time, 1.9/s with 8 parallel
+slots). A progress line is printed every 15 s; every answer is saved at once, so a stopped run continues where
+it was; failed requests are retried with fewer workers, and the run pauses if memory runs short.
+
+### 6b. Realistic failures and failures during healing
+```bash
+uv run python experiments/run_scenario.py experiments/scenarios/kills_N8.yaml    # 1, 2, 3 of 8 dead, every set
+uv run python experiments/run_scenario.py experiments/scenarios/heal2_N8.yaml    # 2nd failure 10 s after the 1st
+```
+`kills_N8` kills 1, 2 and 3 of 8 nodes in every combination (92 sets per layout, healing off) and reports the
+mean and the worst set per number of dead nodes. `heal2_N8` kills every pair of nodes 10 s apart with healing
+on, so the second failure lands while the first is still being repaired (`--failures gap_s=6` for other gaps).
+
 ### 7. Run everything
 ```bash
 tmux new -s runs
 bash experiments/run_all.sh 2>&1 | tee results/run_all_console.log
 ```
 Exports whatever is missing, then runs `heal_N8`, `hot_N8`, `net_N8` (each with and without its feature),
-`scale`, and RAG accuracy, printing each report as it finishes (roughly 5–6 hours). `bash
-experiments/run_all.sh heal net` runs only some steps. Full logs go to `results/run_all/<timestamp>/`.
+`scale`, `kills_N8`, `heal2_N8`, and RAG accuracy on the scale and kills runs. Output is shown as it happens
+(one line per failure set or every 15 s of LLM work, with the time left) and written to
+`results/run_all/<timestamp>/`. `bash experiments/run_all.sh kills heal2 rag_kills` runs only some steps.
+The RAG steps start a private Ollama with 8 parallel slots (settings at the top of the script) and stop it
+afterwards; they take hours, depending on how many prompts are new.
 
 To run the router as a standalone service instead:
 ```bash

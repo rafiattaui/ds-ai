@@ -1,0 +1,44 @@
+# Scenario 7: the realistic failures. 8 nodes, 2x storage (2.25x for the two hot-shard layouts), 1, 2 and 3
+# nodes killed at once, EVERY set (8 + 28 + 56 = 92 per layout), self-healing off: what the layout alone
+# protects. kill4_N8 / scale kill half the cluster, where every layout loses ~20%; heal_N8 kills only a node
+# and its mirror partner, the worst case for the mirrored layouts. Here both the mean over all sets (what a
+# random failure of that size costs) and the worst set (the most it can cost) are measured fairly.
+# Expected: 1 dead costs nobody anything; with 2 or 3 dead the mirrored layouts (hash, semantic) lose nothing
+# in most sets and whole shards in the sets containing a mirror pair (4 of 28, 24 of 56), while the hybrid
+# loses a little in every set.
+#
+# One cluster per layout serves all three kill counts and the healthy passes are shared, so this costs 5
+# cluster starts instead of 15. settle_s is 1 s (3 s in kill4_N8): the failed pass starts only after the
+# router has detected every dead node, so the extra wait bought nothing but time (92 sets x 5 layouts).
+#
+# Needs the 8-node exports of kill4_N8 and hot_N8. Run (~50 min on the GB10; use tmux):
+#   uv run python experiments/run_scenario.py experiments/scenarios/kills_N8.yaml
+# Quick check (5 seeded sets per kill count, 3 layouts):
+#   uv run python experiments/run_scenario.py experiments/scenarios/kills_N8.yaml --sample-sets 5 --layouts hash,semantic,hybrid
+# Then RAG accuracy per kill count, with the worst-set metrics:
+#   uv run python analysis/rag_accuracy.py results/scenarios/kills_N8/full/<timestamp>/run.jsonl
+name: kills_N8
+layouts: [hash, semantic, hybrid, semantic_225, hybrid_hot_225]
+nodes: 8
+k: 10
+concurrency: 8
+healthy_passes: 2
+traffic:
+  zipf: 0.0
+failures:
+  kill: [1, 2, 3]                  # every set of 1, then 2, then 3 dead nodes; reported per count
+  sets: all
+  settle_s: 1.0
+runtime:                           # identical to kill4_N8
+  p2c: true
+  retry: true
+  hedge: false
+  fallback: true
+  degraded_path: true
+  self_healing: false
+  heartbeat_s: 0.5
+  misses: 3
+  request_timeout_s: 2.0
+cluster:
+  backend: docker
+  cores_per_node: 1

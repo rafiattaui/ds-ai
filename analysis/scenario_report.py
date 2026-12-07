@@ -18,6 +18,10 @@ Node-count sweeps (`nodes: [2, 4, ...]`): the kill-set report for every N, then 
 latency and throughput, loss and topic recall under failure, and H3: the hybrid's topic-level gain over
 semantic and the share of the gap to hash it closes, per N).
 
+Kill-count sweeps (`kill: [1, 2, 3]`): the kill-set report for every number of dead nodes, then a summary
+across them. Every kill-set report also shows the spread over failure sets (worst set, standard deviation,
+share of sets losing more than BIG_LOSS): layouts with the same mean loss can differ a lot in the worst case.
+
 Network scenarios: the same metrics per network condition, plus a p50 / p99 matrix (layout x condition).
 Kill-set reports end with 95% confidence intervals (analysis/stats.py: bootstrap over the test questions,
 stratified by topic) for recall, loss and the topic metrics, paired differences between layouts, and the
@@ -43,6 +47,7 @@ from prep.config import data_dir, load_config  # noqa: E402
 from prep.data import NO_TOPIC, OTHER_TOPIC  # noqa: E402
 
 BACKGROUND = {NO_TOPIC, OTHER_TOPIC}
+BIG_LOSS = 0.05  # a failure set (or sequence) "hurts" when it loses more than this much recall
 
 
 # --------------------------------------------------------------------------------------------- loading
@@ -213,6 +218,8 @@ def report(run_files, config: str = "sim/config.yaml", subsample: int | None = N
         out = report_network(sc, df, topics)
     elif isinstance(sc["nodes"], list):
         out = report_scaling(sc, df, events, topics, cfg, data)
+    elif isinstance(sc["failures"].get("kill"), list):
+        out = report_kill_sweep(sc, df, events, topics, cfg, data)
     else:
         out = report_kills(sc, df, events, topics, cfg, data)
     (run_files[-1].parent / "summary.json").write_text(json.dumps(out, indent=2, default=float), encoding="utf-8")
@@ -226,8 +233,12 @@ def report_kills(sc, df, events, topics, cfg, data) -> dict:
         sets = [group_stats(gs, topics) for _, gs in g[g["phase"] == "failed"].groupby("kill_set")]
         failed = mean_dicts(sets)
         if sets:
+            losses = np.array([healthy["recall"] - s["recall"] for s in sets])
             failed["recall_min_set"] = float(min(s["recall"] for s in sets))
             failed["n_sets"] = len(sets)
+            failed["loss_max_set"] = float(losses.max())
+            failed["loss_sd_sets"] = float(losses.std(ddof=1)) if len(losses) > 1 else 0.0
+            failed["sets_big_loss"] = float((losses > BIG_LOSS).mean())
         det = [e["detect_s"] for e in events if e["layout"] == layout and e.get("event") == "killed" and "detect_s" in e]
         summary[layout] = {"healthy": healthy, "failed": failed, "detect_s_mean": float(np.mean(det)) if det else None}
     sim = simulate_same_sets(cfg, data, sc, df) if (df["phase"] == "failed").any() else {}
@@ -245,6 +256,14 @@ def report_kills(sc, df, events, topics, cfg, data) -> dict:
                 _table_row(L, phase, x, loss)
         if s["detect_s_mean"] is not None:
             print(f"{'':<16} failure detected after {s['detect_s_mean']:.2f}s on average")
+    if any(x["failed"] for x in summary.values()):
+        print("\nSpread over failure sets (loss = healthy recall - the set's recall)")
+        print(f"{'layout':<16} {'sets':>5} {'mean loss':>10} {'worst set':>10} {'SD':>7} {f'sets > {BIG_LOSS:g}':>12}")
+        for L, x in summary.items():
+            f = x["failed"]
+            if f:
+                print(f"{L:<16} {f['n_sets']:>5} {x['healthy']['recall'] - f['recall']:>10.3f} "
+                      f"{f['loss_max_set']:>10.3f} {f['loss_sd_sets']:>7.3f} {f['sets_big_loss']:>12.1%}")
     if sim:
         print("\nReal vs simulated (sim Q3 model, exact search) on the SAME failure sets and traffic:")
         print(f"{'layout':<16} {'loss real/sim':>15} {'topic10 real/sim':>18} {'worst real/sim':>16}  sets")
@@ -336,6 +355,36 @@ def report_scaling(sc, df, events, topics, cfg, data) -> dict:
     return {"scenario": sc["name"], "per_nodes": {str(N): r for N, r in per_n.items()}, "h3": trend}
 
 
+def report_kill_sweep(sc, df, events, topics, cfg, data) -> dict:
+    """The kill-set report for every number of dead nodes (shared healthy passes), then the summary across them."""
+    dead = df["kill_set"].map(len)
+    counts = sorted(int(k) for k in dead[df["phase"] == "failed"].unique())
+    per_k = {}
+    for kd in counts:
+        sub = df[(df["phase"] == "healthy") | ((df["phase"] == "failed") & (dead == kd))]
+        ev = [e for e in events if len(e.get("kill_set", [])) == kd]
+        per_k[kd] = report_kills(sc, sub, ev, topics, cfg, data)
+    layouts = list(dict.fromkeys(df["layout"]))
+
+    print(f"\n{sc['name']}: summary across the number of dead nodes ({sc['nodes']} nodes; loss, topic and gold "
+          f"columns: mean over every set; worst set / sets > {BIG_LOSS:g}: the spread over sets)")
+    print(f"{'layout':<16} {'dead':>4} {'sets':>5} {'loss':>6} {'worst set':>10} {f'sets > {BIG_LOSS:g}':>12} "
+          f"{'topic10':>8} {'worst':>6} {'gold':>6} {'p50ms':>6} {'p99ms':>6} {'degr':>5} {'lost':>5} | "
+          f"{'sim loss':>8}")
+    for L in layouts:
+        for kd, r in per_k.items():
+            s = r["summary"].get(L)
+            if not s or not s["failed"]:
+                continue
+            h, f = s["healthy"], s["failed"]
+            sim = r["simulated_same_sets"].get(L, {})
+            print(f"{L:<16} {kd:>4} {f['n_sets']:>5} {h['recall'] - f['recall']:>6.3f} {f['loss_max_set']:>10.3f} "
+                  f"{f['sets_big_loss']:>12.1%} {_fmt(f['topic_p10'], '.3f', 8)} {_fmt(f['topic_worst'], '.3f', 6)} "
+                  f"{f['gold_hit']:>6.3f} {f['p50_ms']:>6.1f} {f['p99_ms']:>6.1f} {f['degraded']:>5.2f} "
+                  f"{f['lost']:>5.2f} | {_fmt(sim.get('loss', np.nan), '.3f', 8)}")
+    return {"scenario": sc["name"], "per_dead": {str(kd): r for kd, r in per_k.items()}}
+
+
 def _describe(c: dict) -> str:
     parts = []
     if c.get("delay_ms") or c.get("jitter_ms"):
@@ -420,6 +469,8 @@ def report_sequential(sc, df, events, topics) -> dict:
             if heal_done_t is not None:
                 add("1 dead, healing", a1[a1["t"] < heal_done_t])
                 add("1 dead, healed", a1[a1["t"] >= heal_done_t + 1.0])
+            elif sc["runtime"].get("self_healing"):  # the next failure (or the end) came before healing was done
+                add("1 dead, healing", a1)
             else:
                 add("1 dead (no healing)", a1[a1["t"] >= t1 + 2.0] if t1 else a1)
             if len(kills) > 1:
@@ -434,8 +485,12 @@ def report_sequential(sc, df, events, topics) -> dict:
                     "max_shard_s": max((e["total_s"] for e in rebuilt), default=0.0),
                     "sources_per_shard": float(np.mean([e["sources"] for e in rebuilt])) if rebuilt else 0.0,
                 })
+        last = [w["loss"] for w in windows.get("2 dead", []) if w]  # one value per sequence
+        spread = ({"n": len(last), "loss_mean": float(np.mean(last)), "loss_max": float(np.max(last)),
+                   "loss_sd": float(np.std(last, ddof=1)) if len(last) > 1 else 0.0,
+                   "seqs_big_loss": float((np.array(last) > BIG_LOSS).mean())} if last else None)
         summary[layout] = {"windows": {w: mean_dicts(v) for w, v in windows.items()},
-                           "healing": mean_dicts(heal_rows) if heal_rows else None}
+                           "healing": mean_dicts(heal_rows) if heal_rows else None, "two_dead_spread": spread}
 
     print(f"\n{sc['name']}: {sc['nodes']} nodes, sequential failures {sc['failures']['sequences']}, "
           f"self_healing={sc['runtime'].get('self_healing')} (mean over sequences)")
@@ -446,6 +501,13 @@ def report_sequential(sc, df, events, topics) -> dict:
                 _table_row(L, w, x, x["loss"] if w != "healthy" else 0.0)
     print(f"(loss: per question vs its own healthy recall; topic columns blank for windows covering "
           f"< {MIN_COVERAGE:.0%} of the test questions)")
+    spreads = {L: s["two_dead_spread"] for L, s in summary.items() if s["two_dead_spread"]}
+    if any(x["n"] > 1 for x in spreads.values()):
+        print("\nAfter the 2nd failure, spread over sequences")
+        print(f"{'layout':<16} {'seqs':>5} {'mean loss':>10} {'worst seq':>10} {'SD':>7} {f'seqs > {BIG_LOSS:g}':>12}")
+        for L, x in spreads.items():
+            print(f"{L:<16} {x['n']:>5} {x['loss_mean']:>10.3f} {x['loss_max']:>10.3f} {x['loss_sd']:>7.3f} "
+                  f"{x['seqs_big_loss']:>12.1%}")
     healed = {L: s["healing"] for L, s in summary.items() if s["healing"]}
     if healed:
         print(f"\n{'layout':<16} {'starts':>7} {'copies s':>9} {'heal s':>7} {'rebuilt':>8} {'partial':>8} "

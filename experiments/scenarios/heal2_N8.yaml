@@ -1,0 +1,41 @@
+# Scenario 8: a second failure while the first is still being healed. Like heal_N8, but (1) EVERY pair of
+# nodes (28 sequences per layout), not only a node and its mirror partner, and (2) the second node dies only
+# 10 s after the first instead of 25 s. heal_N8 measured: healing starts ~4.5 s after a kill; full copies are
+# back ~8.5 s (hybrid), ~10 s (semantic), ~11 s (hash) after it; the hybrid's backup pieces only ~15.5 s after
+# it. So at 10 s the hybrid serves again but is not yet protected, and the mirrored layouts are about to
+# finish: the window in which the hybrid's longer full heal could cost something.
+# The report gives, for the window after the second failure, the mean over the 28 pairs and the worst pair.
+#
+# Run (~40 min on the GB10; use tmux). Other gaps: --failures gap_s=6 (mid-heal for all) or gap_s=18 (all healed).
+#   uv run python experiments/run_scenario.py experiments/scenarios/heal2_N8.yaml
+#   uv run python experiments/run_scenario.py experiments/scenarios/heal2_N8.yaml --runtime self_healing=false
+# Quick check: --sample-sets 6 (6 seeded pairs).
+name: heal2_N8
+layouts: [hash, semantic, hybrid]
+nodes: 8
+k: 10
+concurrency: 8
+traffic:
+  zipf: 0.0
+failures:
+  mode: sequential
+  sequences: all_pairs             # every pair of nodes: C(8, 2) = 28 (fresh cluster each)
+  healthy_s: 4                     # healthy traffic before the first failure
+  gap_s: 10                        # time between the two failures: inside the healing of the first
+  observe_s: 9                     # traffic after the second failure (the first 2 s are skipped as transient)
+healing:
+  down_for_s: 3.0
+  parallel: 4
+runtime:
+  p2c: true
+  retry: true
+  hedge: false
+  fallback: true
+  degraded_path: true
+  self_healing: true
+  heartbeat_s: 0.5
+  misses: 3
+  request_timeout_s: 2.0
+cluster:
+  backend: docker
+  cores_per_node: 1

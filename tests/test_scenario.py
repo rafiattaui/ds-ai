@@ -8,7 +8,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "experiments"))
-from run_scenario import kill_sets, resolve_kill  # noqa: E402
+from run_scenario import Progress, kill_counts, kill_sets, resolve_kill, sequences  # noqa: E402
 
 from router.core import Runtime  # noqa: E402
 
@@ -34,6 +34,26 @@ def test_kill_fraction_scales_with_nodes():
     assert len(kill_sets(6, {"kill": 0.5, "sets": "all"})) == 20
 
 
+def test_kill_count_sweep_concatenates_every_count():
+    f = {"kill": [1, 2, 3], "sets": "all"}
+    sets = kill_sets(8, f)
+    assert [len(s) for s in sets] == [1] * 8 + [2] * 28 + [3] * 56 and len(set(sets)) == 92
+    assert kill_counts([1, 2, 3], 8) == [1, 2, 3] and kill_counts(0.5, 8) == [4]
+    sampled = kill_sets(8, {"kill": [1, 2, 3], "sets": {"sample": 5, "seed": 0}})
+    assert [len(s) for s in sampled] == [1] * 5 + [2] * 5 + [3] * 5
+
+
+def test_all_pairs_sequences():
+    assert len(sequences({"sequences": "all_pairs"}, 8)) == 28
+    assert sequences({"sequences": [[0, 1], [3, 2]]}, 8) == [[0, 1], [3, 2]]
+
+
+def test_progress_counts_and_is_silent_without_a_total():
+    p = Progress(4)
+    assert p.step().startswith("| 1/4 (25%)") and p.step().startswith("| 2/4 (50%)")
+    assert Progress(0).step() == ""
+
+
 @pytest.mark.parametrize("path", sorted((ROOT / "experiments" / "scenarios").glob("*.yaml")), ids=lambda p: p.stem)
 def test_scenario_files_are_valid(path):
     sc = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -47,7 +67,7 @@ def test_scenario_files_are_valid(path):
     for N in counts:
         assert N * sc["cluster"]["cores_per_node"] <= 10, "nodes must fit on the GB10's 10 fast cores"
         if mode == "sequential":
-            for seq in f["sequences"]:
+            for seq in sequences(f, N):
                 assert len(set(seq)) == len(seq) < N and all(0 <= n < N for n in seq)
             assert f["gap_s"] > sc.get("healing", {}).get("down_for_s", 0), "healing must be able to start in the gap"
         elif mode == "network":
@@ -58,4 +78,4 @@ def test_scenario_files_are_valid(path):
                 nodes = c.get("nodes", "all")
                 assert nodes == "all" or all(0 <= n < N for n in nodes)
         else:
-            assert 1 <= resolve_kill(f["kill"], N) < N
+            assert all(1 <= kd < N for kd in kill_counts(f["kill"], N))

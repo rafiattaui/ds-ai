@@ -5,6 +5,7 @@
 Options: --config sim/config.yaml  --layouts hybrid,semantic  --backend docker|process  --sample-sets N
          --nodes 2,4    (override the scenario's node count(s))
          --runtime hedge=true --runtime self_healing=false   (override runtime flags; recorded in the log)
+         --failures gap_s=6   (override a value of the scenario's `failures:` block; recorded in the log)
          --no-report
 
 Traffic (scenario `traffic:` block): by default every test question once per pass, in order. With
@@ -14,9 +15,10 @@ in every pass, so a few topics are hot.
 Failure modes (scenario `failures:` block)
   kill sets (default)   HEALTHY pass(es), then for each set of nodes: kill them together, wait until the
                         router has detected it, run a FAILED pass, revive them, wait until they are back.
-                        `kill` is a node count, or a fraction of the nodes (0.5 = half). With `nodes: [2, 4,
-                        6, 8]` the whole scenario runs at each node count (scaling sweep; layouts exported
-                        per N).
+                        `kill` is a node count, or a fraction of the nodes (0.5 = half), or a list of
+                        counts (`kill: [1, 2, 3]`: every set of 1, then of 2, then of 3 nodes, on one
+                        cluster with shared healthy passes; reported per count). With `nodes: [2, 4, 6, 8]`
+                        the whole scenario runs at each node count (scaling sweep; layouts exported per N).
   mode: network         no node fails; per network condition (delay +- jitter, packet loss, on all or some
                         nodes) `passes` passes. Docker: real `tc netem` in the containers; process backend:
                         emulated in the router's HTTP transport (delay and jitter only roughly the same).
@@ -24,6 +26,9 @@ Failure modes (scenario `failures:` block)
                         the first node, `gap_s` later the second, ... then observe for `observe_s`. With
                         runtime `self_healing: true` the controller rebuilds lost data meanwhile, so the
                         effect of healing on the NEXT failure is measured (run once with and once without).
+                        `sequences: all_pairs` = every pair of nodes (C(N, 2) sequences).
+Progress: every pass / failure set / sequence prints one line at once (stdout is line-buffered, also through a
+pipe or tee), with the count done, the time elapsed and an estimate of the time left for the whole run.
 Every query is one JSON line in results/scenarios/<name>/<data>/<timestamp>/run.jsonl (first line = header
 with the full scenario, data config and git commit). Metrics are computed afterwards by
 analysis/scenario_report.py, never here.
@@ -233,16 +238,54 @@ def resolve_kill(kill, n_nodes: int) -> int:
     return int(kill)
 
 
+def kill_counts(kill, n_nodes: int) -> list[int]:
+    """`kill: [1, 2, 3]` = a sweep over the number of dead nodes; a single value = one count."""
+    return [resolve_kill(k, n_nodes) for k in (kill if isinstance(kill, list) else [kill])]
+
+
 def kill_sets(n_nodes: int, failures: dict) -> list[tuple[int, ...]]:
-    """`sets: all` = every combination (like the simulation); `{sample: n, seed: s}` = a seeded random subset;
-    or an explicit list like [[1, 2], [0, 3]]."""
-    every = list(itertools.combinations(range(n_nodes), resolve_kill(failures["kill"], n_nodes)))
+    """`sets: all` = every combination (like the simulation); `{sample: n, seed: s}` = a seeded random subset
+    (per kill count); or an explicit list like [[1, 2], [0, 3]]."""
     spec = failures["sets"]
-    if spec == "all":
-        return every
-    if isinstance(spec, dict):
-        return sorted(random.Random(spec.get("seed", 0)).sample(every, min(spec["sample"], len(every))))
-    return [tuple(s) for s in spec]
+    out: list[tuple[int, ...]] = []
+    for kd in kill_counts(failures["kill"], n_nodes):
+        every = list(itertools.combinations(range(n_nodes), kd))
+        if spec == "all":
+            out += every
+        elif isinstance(spec, dict):
+            out += sorted(random.Random(spec.get("seed", 0)).sample(every, min(spec["sample"], len(every))))
+        else:
+            return [tuple(s) for s in spec]
+    return out
+
+
+def sequences(failures: dict, n_nodes: int) -> list[list[int]]:
+    """Sequential failures: an explicit list like [[0, 1], [3, 2]], or `all_pairs` = every pair of nodes."""
+    spec = failures["sequences"]
+    if spec == "all_pairs":
+        return [list(p) for p in itertools.combinations(range(n_nodes), 2)]
+    return [list(s) for s in spec]
+
+
+def clock(seconds: float) -> str:
+    s = int(max(0, seconds))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+class Progress:
+    """Counts the run's units (passes, failure sets, sequences) and estimates the time left."""
+
+    def __init__(self, total: int):
+        self.total, self.done, self.t0 = total, 0, time.monotonic()
+
+    def step(self) -> str:
+        if not self.total:
+            return ""
+        self.done += 1
+        elapsed = time.monotonic() - self.t0
+        left = elapsed / self.done * (self.total - self.done)
+        return (f"| {self.done}/{self.total} ({self.done / self.total:.0%}), {clock(elapsed)} elapsed, "
+                f"~{clock(left)} left")
 
 
 async def wait_for(cond, timeout: float, step: float = 0.05) -> float:
@@ -284,15 +327,17 @@ class Session:
 
 
 async def run_layout_kills(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors, qids, traffic, cluster,
-                           log) -> None:
+                           log, progress: Progress | None = None) -> None:
+    progress = progress or Progress(0)
     N, k, conc = sc["nodes"], sc["k"], sc["concurrency"]
     async with Session(cluster, layout_dir, rt) as router:
         for p in range(sc.get("healthy_passes", 1)):
             secs = await run_pass(router, vectors, qids, traffic, k, conc,
                                   {"layout": name, "nodes": N, "phase": "healthy", "pass": p, "kill_set": []}, log)
-            print(f"  [{name}] healthy pass {p}: {len(traffic)} queries in {secs:.1f}s")
+            print(f"  [{name}] healthy pass {p}: {len(traffic)} queries in {secs:.1f}s  {progress.step()}")
         f = sc["failures"]
-        for ks in kill_sets(N, f):
+        sets = kill_sets(N, f)
+        for i, ks in enumerate(sets, 1):
             t_kill = time.time()
             cluster.kill(ks)
             detect = await wait_for(lambda: all(not router.up[n] for n in ks),
@@ -303,7 +348,8 @@ async def run_layout_kills(name: str, layout_dir: Path, sc: dict, rt: Runtime, v
             secs = await run_pass(router, vectors, qids, traffic, k, conc,
                                   {"layout": name, "nodes": N, "phase": "failed", "pass": 0, "kill_set": list(ks)},
                                   log)
-            print(f"  [{name}] killed {list(ks)} (detected in {detect:.2f}s): pass in {secs:.1f}s")
+            print(f"  [{name}] set {i}/{len(sets)}: killed {list(ks)} (detected in {detect:.2f}s): pass in "
+                  f"{secs:.1f}s  {progress.step()}")
             cluster.revive(ks)
             back = await wait_for(lambda: all(router.up[n] for n in ks) and not (set(ks) & router.suspect),
                                   timeout=180, step=0.2)
@@ -313,10 +359,12 @@ async def run_layout_kills(name: str, layout_dir: Path, sc: dict, rt: Runtime, v
 
 
 async def run_layout_sequential(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors, qids, traffic,
-                                cluster, log) -> None:
+                                cluster, log, progress: Progress | None = None) -> None:
+    progress = progress or Progress(0)
     k, conc, f = sc["k"], sc["concurrency"], sc["failures"]
     heal_cfg = HealConfig.from_dict(sc.get("healing"))
-    for i, seq in enumerate(f["sequences"]):
+    seqs = sequences(f, sc["nodes"])
+    for i, seq in enumerate(seqs):
         async with Session(cluster, layout_dir, rt) as router:  # fresh cluster for every sequence
             healer = heal_task = None
             if rt.self_healing:
@@ -335,7 +383,8 @@ async def run_layout_sequential(name: str, layout_dir: Path, sc: dict, rt: Runti
                     tag.update(phase=f"after_kill{j + 1}", kill_set=[int(x) for x in seq[:j + 1]])
                     dur = f["gap_s"] if j < len(seq) - 1 else f["observe_s"]
                     n = await run_continuous(router, vectors, qids, traffic, k, conc, t_kill + dur, tag, log)
-                    print(f"  [{name}] seq {i}: killed node {node} -> {n} queries in {dur:.0f}s")
+                    last = f"  {progress.step()}" if j == len(seq) - 1 else ""
+                    print(f"  [{name}] seq {i + 1}/{len(seqs)}: killed node {node} -> {n} queries in {dur:.0f}s{last}")
             finally:
                 if heal_task:
                     heal_task.cancel()
@@ -354,7 +403,8 @@ SHAPE_KEYS = ("delay_ms", "jitter_ms", "loss_pct")
 
 
 async def run_layout_network(name: str, layout_dir: Path, sc: dict, rt: Runtime, vectors, qids, traffic, cluster,
-                             log) -> None:
+                             log, progress: Progress | None = None) -> None:
+    progress = progress or Progress(0)
     N, k, conc, f = sc["nodes"], sc["k"], sc["concurrency"], sc["failures"]
     async with Session(cluster, layout_dir, rt) as router:
         for c in f["conditions"]:
@@ -373,7 +423,8 @@ async def run_layout_network(name: str, layout_dir: Path, sc: dict, rt: Runtime,
                     secs = await run_pass(router, vectors, qids, traffic, k, conc,
                                           {"layout": name, "nodes": N, "phase": c["name"], "pass": p, "kill_set": []},
                                           log)
-                    print(f"  [{name}] {c['name']} pass {p}: {len(traffic)} queries in {secs:.1f}s")
+                    print(f"  [{name}] {c['name']} pass {p}: {len(traffic)} queries in {secs:.1f}s  "
+                          f"{progress.step()}")
             finally:
                 if shaped:
                     cluster.unshape(nodes)
@@ -392,8 +443,11 @@ def main():
                     help="run only N seeded-random failure sets (quick check; means then differ from sim's)")
     ap.add_argument("--runtime", action="append", default=[], metavar="FLAG=VALUE",
                     help="override a runtime flag, e.g. hedge=true (repeatable; recorded in the run header)")
+    ap.add_argument("--failures", action="append", default=[], metavar="KEY=VALUE",
+                    help="override a value of the failures block, e.g. gap_s=6 (repeatable; recorded in the header)")
     ap.add_argument("--no-report", action="store_true")
     a = ap.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)  # progress lines appear at once, also through a pipe or tee
 
     sc = yaml.safe_load(Path(a.scenario).read_text(encoding="utf-8"))
     mode = sc["failures"].get("mode")  # None = kill sets
@@ -404,8 +458,14 @@ def main():
     node_counts = sc["nodes"] if isinstance(sc["nodes"], list) else [sc["nodes"]]
     if len(node_counts) > 1 and mode is not None:
         raise SystemExit("sweeps over node counts are supported for kill-set scenarios only")
+    for kv in a.failures:
+        key, _, value = kv.partition("=")
+        sc["failures"][key.strip()] = yaml.safe_load(value)
     if a.sample_sets and mode is None:
         sc["failures"]["sets"] = {"sample": a.sample_sets, "seed": 0}  # recorded in the run header
+    if a.sample_sets and sequential:  # a seeded subset of the sequences, recorded in the run header
+        every = sequences(sc["failures"], node_counts[0])
+        sc["failures"]["sequences"] = sorted(random.Random(0).sample(every, min(a.sample_sets, len(every))))
     for kv in a.runtime:
         key, _, value = kv.partition("=")
         sc.setdefault("runtime", {})[key.strip()] = yaml.safe_load(value)
@@ -429,18 +489,25 @@ def main():
     qids = pd.read_parquet(data / "test.parquet", columns=["qid"])["qid"].to_numpy()
     traffic = traffic_indices(sc, data, len(vectors))
     if sequential:
-        print(f"{sc['name']}: {len(layouts)} layouts x {len(sc['failures']['sequences'])} failure sequences, "
+        n_seq = len(sequences(sc["failures"], node_counts[0]))
+        units = len(layouts) * n_seq
+        print(f"{sc['name']}: {len(layouts)} layouts x {n_seq} failure sequences, "
               f"self_healing={rt.self_healing}, backend={backend}")
     elif mode == "network":
         f = sc["failures"]
+        units = len(layouts) * len(f["conditions"]) * f.get("passes", 1)
         print(f"{sc['name']}: {len(layouts)} layouts x {len(f['conditions'])} network conditions x "
               f"{f.get('passes', 1)} passes of {len(traffic)} queries, hedge={rt.hedge}, backend={backend}")
     else:
+        units = 0
         for N in node_counts:
             n_sets = len(kill_sets(N, sc["failures"]))
+            units += len(layouts) * (sc.get("healthy_passes", 1) + n_sets)
+            dead = "/".join(str(k) for k in kill_counts(sc["failures"]["kill"], N))
             print(f"{sc['name']}: N={N}: {len(layouts)} layouts x ({sc.get('healthy_passes', 1)} healthy + {n_sets} "
-                  f"failure sets of {resolve_kill(sc['failures']['kill'], N)} nodes) passes of {len(traffic)} "
+                  f"failure sets of {dead} nodes) passes of {len(traffic)} "
                   f"queries, hedge={rt.hedge}, backend={backend}")
+    progress = Progress(units)
 
     out = ROOT / "results" / "scenarios" / sc["name"] / data.name / datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
@@ -461,7 +528,7 @@ def main():
                 cl = (DockerCluster(d, sc["cluster"]["cores_per_node"], build=first) if backend == "docker"
                       else ProcessCluster(d, N))
                 first = False
-                asyncio.run(run(L, d, sc_n, rt, vectors, qids, traffic, cl, log))
+                asyncio.run(run(L, d, sc_n, rt, vectors, qids, traffic, cl, log, progress))
                 fh.flush()
     print(f"-> {run_file}")
 
