@@ -5,6 +5,15 @@
 Options: --nodes N (one node count of a scaling run)  --layouts hash,hybrid  --sets 20 (seeded subset of the
          failure sets, the same for every layout)  --questions 500 (seeded subset)  --dead 2 (only the failure
          sets with that many dead nodes)  --parallel 4  --llm-url http://localhost:11435  --dry-run
+         --temperature 0.7  --llm-seed 1 (sampling temperature and seed; defaults: config llm.temperature, seed)
+
+Temperature and seed. At temperature 0 the model always takes its most likely answer, so the seed does not
+matter and one run is enough. Above 0 it samples, so a temperature is run with several seeds to see the spread.
+Every prompt gets its own sampling seed, derived from the run seed and the prompt (prompt_seed): with one seed
+for all prompts, every prompt of a run would get the same random draw, and a run would be one draw, not one
+draw per prompt. Answers above temperature 0 are cached separately per temperature and seed,
+and the output files get a suffix (rag_summary_t0.7_s1.json), so runs never overwrite or reuse each other.
+analysis/temperature_report.py puts the runs side by side.
 
 For every logged query the LLM (Ollama; model, prompt and settings from sim/config.yaml `llm`, the same prompt
 as sim Q4) answers the question from the top-`top_k_context` chunks the system actually retrieved. Two
@@ -49,6 +58,7 @@ import random
 import sys
 import threading
 import time
+import zlib
 from collections import deque
 from pathlib import Path
 
@@ -171,7 +181,7 @@ class AnswerCache:
                         if stop.is_set():
                             return
                         try:
-                            answer = ask_fn(client, llm, seed, prompt(jobs[k][0], [texts[c] for c in jobs[k][1]]))
+                            answer = ask_fn(client, llm, prompt_seed(llm, seed, k), prompt(jobs[k][0], [texts[c] for c in jobs[k][1]]))
                             with lock:
                                 state["active"] -= 1
                             break
@@ -248,7 +258,27 @@ class AnswerCache:
 
 
 def key_of(llm: dict, qid: int, ids) -> str:
-    return f"{llm['model']}|ctx{llm.get('num_ctx') or 'default'}|{qid}|{','.join(str(int(i)) for i in ids)}"
+    """Cache key of one prompt. At temperature 0 the answer does not depend on the seed, and the key is the one
+    earlier runs used (their cached answers stay valid). Above 0 the temperature and the seed are part of it, so
+    runs at different temperatures or seeds never reuse each other's answers."""
+    key = f"{llm['model']}|ctx{llm.get('num_ctx') or 'default'}|{qid}|{','.join(str(int(i)) for i in ids)}"
+    t = float(llm.get("temperature") or 0)
+    return key if t == 0 else f"{key}|t{t:g}|ps{int(llm.get('seed', 0))}"  # ps: per-prompt seeds (prompt_seed)
+
+
+def prompt_seed(llm: dict, seed: int, key: str) -> int:
+    """Sampling seed of one prompt. Above temperature 0 it is derived from the prompt's cache key, which holds
+    the question, the context, the temperature and the run seed: prompts draw independently of each other, and
+    asking the same prompt again in the same run gives the same answer. At temperature 0 nothing is drawn."""
+    if float(llm.get("temperature") or 0) == 0:
+        return seed
+    return zlib.crc32(key.encode()) % (2**31 - 1) + 1
+
+
+def run_tag(llm: dict) -> str:
+    """Suffix of the output files: empty at temperature 0, e.g. '_t0.7_s1' otherwise."""
+    t = float(llm.get("temperature") or 0)
+    return "" if t == 0 else f"_t{t:g}_s{int(llm.get('seed', 0))}"
 
 
 # --------------------------------------------------------------------------------------------- H5
@@ -371,6 +401,8 @@ def main():
     ap.add_argument("--progress-s", type=float, default=15.0, help="seconds between progress lines")
     ap.add_argument("--min-free-gb", type=float, default=6.0,
                     help="below this much free memory, one request at a time; below half of it, pause")
+    ap.add_argument("--temperature", type=float, default=None, help="sampling temperature (default: config)")
+    ap.add_argument("--llm-seed", type=int, default=None, help="sampling seed of the LLM (default: config seed)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # every line shows at once, also through a pipe or tee
@@ -387,6 +419,11 @@ def main():
     llm, seed, k_ctx = dict(cfg["llm"]), cfg["seed"], cfg["llm"]["top_k_context"]
     if a.llm_url:
         llm["url"] = a.llm_url.rstrip("/")
+    if a.temperature is not None:
+        llm["temperature"] = a.temperature
+    if a.llm_seed is not None:
+        seed = a.llm_seed  # only the LLM's sampling; question and set subsets keep their own fixed seeds
+    llm["seed"] = seed  # part of the cache key above temperature 0
     data = ROOT / header["data"]
     df = select(df, a)
 
@@ -451,8 +488,8 @@ def main():
                             "ci": wilson(int(without.sum()), len(without))}}
 
     # ------------------------------------------------------------------ report
-    print(f"\nRAG accuracy, {llm['model']} (temperature {llm['temperature']}, top-{k_ctx} retrieved chunks), "
-          f"{len(asked)} questions; invalid answers {invalid:.1%}")
+    print(f"\nRAG accuracy, {llm['model']} (temperature {llm['temperature']:g}, seed {seed}, top-{k_ctx} retrieved "
+          f"chunks), {len(asked)} questions; invalid answers {invalid:.1%}")
     print(f"references: no context {refs['none']['accuracy']:.3f} [{refs['none']['ci'][0]:.3f}, "
           f"{refs['none']['ci'][1]:.3f}], gold abstract {refs['gold']['accuracy']:.3f} [{refs['gold']['ci'][0]:.3f}, "
           f"{refs['gold']['ci'][1]:.3f}], majority class '{refs['majority_class']['label']}' "
@@ -498,19 +535,21 @@ def main():
 
     out_dir = files[-1].parent
     cols = ["layout", "phase", "kill_set", "q", "answer", "correct", "recall", "gold_in_ctx"]
-    with (out_dir / "rag_answers.jsonl").open("w", encoding="utf-8") as fh:
+    tag = run_tag(llm)
+    with (out_dir / f"rag_answers{tag}.jsonl").open("w", encoding="utf-8") as fh:
         for rec in df[cols].to_dict("records"):
             rec["qid"] = int(qids[rec["q"]])
             fh.write(json.dumps(rec, default=lambda v: list(v) if isinstance(v, tuple) else float(v)) + "\n")
-    summary = {"scenario": sc["name"], "model": llm["model"], "num_ctx": llm.get("num_ctx"), "top_k_context": k_ctx,
+    summary = {"scenario": sc["name"], "model": llm["model"], "temperature": float(llm["temperature"]), "seed": seed,
+               "num_ctx": llm.get("num_ctx"), "top_k_context": k_ctx,
                "questions": int(len(asked)), "failure_sets": n_sets, "invalid": invalid, "references": refs,
-               "h5": hyp, "gold_in_context": gold_ctx}
+               "h5": hyp, "gold_in_context": gold_ctx, "dead": sorted(int(kd) for kd in blocks)}
     if len(blocks) == 1:  # the layout of earlier summaries, plus the spread
         summary.update(next(iter(blocks.values())))
     else:
         summary["per_dead"] = {str(kd): blk for kd, blk in blocks.items()}
-    (out_dir / "rag_summary.json").write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
-    print(f"-> {out_dir / 'rag_summary.json'}")
+    (out_dir / f"rag_summary{tag}.json").write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
+    print(f"-> {out_dir / f'rag_summary{tag}.json'}")
 
 
 if __name__ == "__main__":

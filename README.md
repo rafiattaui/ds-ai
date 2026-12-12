@@ -227,6 +227,19 @@ The LLM is the slow part (about 1.4 prompts/s on the GB10 with one request at a 
 slots). A progress line is printed every 15 s; every answer is saved at once, so a stopped run continues where
 it was; failed requests are retried with fewer workers, and the run pauses if memory runs short.
 
+The default temperature is 0 (the model always gives its most likely answer). To see whether the results
+hold when the model samples, ask again at other temperatures:
+```bash
+RAG_TEMPS="0.3 0.7 1" RAG_SEEDS="0" bash experiments/run_all.sh rag_temps 2>&1 | tee results/rag_temps_console.log
+uv run --with reportlab python analysis/temperature_report.py --out reports/results_temperature.pdf
+```
+`rag_temps` repeats the RAG step on the newest `kills_N8` and `scale` runs for every temperature and LLM seed
+(`--temperature`, `--llm-seed` of `rag_accuracy.py`). Nothing is cached for a new temperature and seed, so
+each one asks every prompt again: about 3 h for the kills run and 5 h for the scale run. Results are written
+next to each run as `rag_summary_t<temp>_s<seed>.json`; the temperature-0 files are not touched.
+`RAG_TEMP_RUNS=kills` does the kills run only. `temperature_report.py` puts every temperature side by side
+(worst-set and mean accuracy, paired differences, spread over failure sets), averaging over seeds.
+
 ### 6b. Realistic failures and failures during healing
 ```bash
 uv run python experiments/run_scenario.py experiments/scenarios/kills_N8.yaml    # 1, 2, 3 of 8 dead, every set

@@ -15,6 +15,8 @@
 #   rag        RAG accuracy on the scale run's 8-node part (cached after the first run)     minutes if cached
 #   rag_kills  RAG accuracy on the kills run, per number of dead nodes                      hours (see below)
 #   kill4      kill4_N8 again (optional, not in the default list: scale already covers it)
+#   rag_temps  RAG accuracy again at other LLM temperatures (optional, not in the default list)  ~9 h per
+#              temperature and seed for both runs; ~3 h for the kills run alone
 #
 # Progress: every step's output is shown here as it happens AND written to results/run_all/<timestamp>/
 # <name>.log (the log keeps everything; the screen leaves out container start-up noise). Scenario steps print
@@ -33,6 +35,14 @@
 #   RAG_MIN_FREE_GB=30     start it only with this much free memory (it needs up to ~22 GB), else use the system's
 #   RAG_LAYOUTS=hash,semantic,hybrid   ask for these layouts only (default: all in the run)
 # rag_accuracy itself halves its workers when a request fails or times out and pauses when memory runs short.
+#
+# rag_temps repeats the rag steps above temperature 0 (the default steps run at the config's temperature, 0).
+# Nothing is cached for a new temperature and seed, so every prompt is asked again. Each temperature and seed
+# does the kills run (1-3 dead) and then the scale run (4 dead), so results are complete one seed at a time. Results are written next to each run
+# as rag_summary_t<temp>_s<seed>.json; analysis/temperature_report.py puts them side by side.
+#   RAG_TEMPS="0.3 0.7 1"       temperatures
+#   RAG_SEEDS="0"               LLM seeds per temperature, e.g. "0 1 2" for three samples
+#   RAG_TEMP_RUNS="kills scale" which runs: kills (1-3 of 8 dead) and/or scale (4 of 8 dead)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONIOENCODING=utf-8 PYTHONUNBUFFERED=1 HF_HUB_DISABLE_SYMLINKS_WARNING=1 TOKENIZERS_PARALLELISM=false
@@ -47,6 +57,9 @@ RAG_OLLAMA=${RAG_OLLAMA:-private}
 RAG_PARALLEL=${RAG_PARALLEL:-8}
 RAG_PORT=${RAG_PORT:-11435}
 RAG_MIN_FREE_GB=${RAG_MIN_FREE_GB:-30}
+RAG_TEMPS=${RAG_TEMPS:-0.3 0.7 1}
+RAG_SEEDS=${RAG_SEEDS:-0}
+RAG_TEMP_RUNS=${RAG_TEMP_RUNS:-kills scale}
 LLM_PID=""
 # start-up noise kept in the logs but not shown on screen
 QUIET='^(Uninstalled|Installed|Resolved|Audited|Prepared) [0-9]+ package|^ *node[0-9]+: .* OK$|^(compose|endpoints): |^ *(Container|Network|Volume) |^stopped$|^started [0-9]+ nodes'
@@ -186,13 +199,23 @@ step_kills() { scenario kills experiments/scenarios/kills_N8.yaml; }
 step_heal2() { scenario heal2 experiments/scenarios/heal2_N8.yaml; }
 step_rag() { rag_on rag scale --nodes 8; }
 step_rag_kills() { rag_on rag_kills kills_N8; }
+step_rag_temps() {
+  local r t s
+  for t in $RAG_TEMPS; do for s in $RAG_SEEDS; do for r in $RAG_TEMP_RUNS; do
+    case $r in
+      kills) rag_on "rag_kills_t${t}_s${s}" kills_N8 --temperature "$t" --llm-seed "$s" ;;
+      scale) rag_on "rag_scale_t${t}_s${s}" scale --nodes 8 --temperature "$t" --llm-seed "$s" ;;
+      *) say "-- rag_temps: unknown run '$r' in RAG_TEMP_RUNS (kills, scale)"; FAILED+=("rag_temps_$r") ;;
+    esac
+  done; done; done
+}
 
 for s in "${STEPS[@]}"; do
   if declare -F "step_$s" > /dev/null; then
     say "== $s"
     "step_$s"
   else
-    say "== unknown step '$s' (steps: exports heal hot net scale kills heal2 rag rag_kills kill4)"
+    say "== unknown step '$s' (steps: exports heal hot net scale kills heal2 rag rag_kills rag_temps kill4)"
     FAILED+=("$s")
   fi
 done

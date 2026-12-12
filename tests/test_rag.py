@@ -108,3 +108,17 @@ def test_set_spread_finds_the_worst_set_and_pairs():
     assert sem["blackout"] == pytest.approx(0.25) and sem["gold_min_set"] == pytest.approx(0.5)
     est, lo, hi = sp["pairs"]["hybrid-semantic"]
     assert est == pytest.approx(0.35) and lo < est < hi and lo > 0
+
+
+def test_cache_key_keeps_temperature_0_answers_and_separates_other_runs():
+    base = {"model": "m", "num_ctx": 8192, "temperature": 0, "seed": 0}
+    old = "m|ctx8192|7|1,2,3"  # the key format of the runs before temperature was configurable
+    assert rag.key_of(base, 7, [1, 2, 3]) == old == rag.key_of({**base, "seed": 5}, 7, [1, 2, 3])
+    warm, other_seed = {**base, "temperature": 0.7}, {**base, "temperature": 0.7, "seed": 1}
+    keys = {rag.key_of(x, 7, [1, 2, 3]) for x in (base, warm, other_seed, {**base, "temperature": 1.0})}
+    assert len(keys) == 4 and rag.key_of(warm, 7, [1, 2, 3]) == old + "|t0.7|ps0"
+    k1, k2 = rag.key_of(warm, 7, [1, 2, 3]), rag.key_of(warm, 8, [1, 2, 3])
+    seeds = {rag.prompt_seed(warm, 0, k1), rag.prompt_seed(warm, 0, k2), rag.prompt_seed(other_seed, 1, rag.key_of(other_seed, 7, [1, 2, 3]))}
+    assert len(seeds) == 3 and rag.prompt_seed(warm, 0, k1) == rag.prompt_seed(warm, 0, k1) > 0  # own draw per prompt, repeatable
+    assert rag.prompt_seed(base, 42, old) == 42  # temperature 0: the config seed, as before
+    assert rag.run_tag(base) == "" and rag.run_tag(other_seed) == "_t0.7_s1" and rag.run_tag({**base, "temperature": 1.0}) == "_t1_s0"

@@ -16,3 +16,5 @@ results/
 
 # Generated cluster files (absolute host paths)
 experiments/generated/
+
+reports/
